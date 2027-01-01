@@ -1,4 +1,4 @@
-// cl /std:c++17 /O2 /GR- /EHs-c- /GS- /Gs1048576 /Zc:threadSafeInit- /utf-8 /I. main4.cpp tinycrt.c lib/*.c lib/wasm3/*.c /link /NODEFAULTLIB /IGNORE:4210 /OPT:REF /OPT:ICF kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib winhttp.lib ole32.lib opengl32.lib gdiplus.lib advapi32.lib shlwapi.lib
+// cl /std:c++17 /O2 /GR- /EHs-c- /GS /Gs1048576 /Zc:threadSafeInit- /utf-8 /I. main4.cpp tinycrt.c lib/*.c lib/wasm3/*.c /link /NODEFAULTLIB /IGNORE:4210 /OPT:REF /OPT:ICF kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib winhttp.lib ole32.lib opengl32.lib gdiplus.lib advapi32.lib shlwapi.lib
 /*
  * Copyright (C) 2026 mcreatorLoginDanila also known as NotAndrey
  *
@@ -19,6 +19,32 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+extern "C" {
+    uintptr_t __security_cookie = 0x2B992DDFA232ULL;
+    void __fastcall __security_check_cookie(uintptr_t cookie) {
+        if (cookie != __security_cookie) {
+            TerminateProcess(GetCurrentProcess(), 0xC0000409);
+        }
+    }
+    void __security_init_cookie(void) {
+        LARGE_INTEGER perf;
+        QueryPerformanceCounter(&perf);
+        uintptr_t cookie = (uintptr_t)perf.QuadPart;
+        cookie ^= (uintptr_t)GetCurrentProcessId();
+        cookie ^= (uintptr_t)GetCurrentThreadId();
+        if (cookie == 0) cookie = 0x2B992DDFA232ULL;
+        __security_cookie = cookie;
+    }
+    void __cdecl __report_rangecheckfailure(void) {
+        TerminateProcess(GetCurrentProcess(), 0xC0000409);
+    }
+    EXCEPTION_DISPOSITION __cdecl __GSHandlerCheck(struct _EXCEPTION_RECORD* ExceptionRecord, void* EstablisherFrame, struct _CONTEXT* ContextRecord, struct _DISPATCHER_CONTEXT* DispatcherContext) {
+        return ExceptionContinueSearch;
+    }
+    EXCEPTION_DISPOSITION __cdecl __GSHandlerCheck_SEH(struct _EXCEPTION_RECORD* ExceptionRecord, void* EstablisherFrame, struct _CONTEXT* ContextRecord, struct _DISPATCHER_CONTEXT* DispatcherContext) {
+        return ExceptionContinueSearch;
+    }
+}
 void* operator new(size_t size) {
     return HeapAlloc(GetProcessHeap(), 0, size ? size : 1);
 }
@@ -151,8 +177,20 @@ public:
         m_size = newSize;
     }
     void push_back(const T& val) {
-        if (m_size == m_capacity) reserve(m_capacity == 0 ? 8 : m_capacity * 2);
-        new (&m_data[m_size]) T(val);
+        if (m_size == m_capacity) {
+            bool isInternal = (&val >= m_data && &val < m_data + m_size);
+            if (isInternal) {
+                T copy = val;
+                reserve(m_capacity == 0 ? 8 : m_capacity * 2);
+                new (&m_data[m_size]) T(static_cast<T&&>(copy));
+            } else {
+                reserve(m_capacity == 0 ? 8 : m_capacity * 2);
+                new (&m_data[m_size]) T(val);
+            }
+        }
+        else {
+            new (&m_data[m_size]) T(val);
+        }
         m_size++;
     }
     void push_back(T&& val) {
@@ -362,14 +400,11 @@ public:
     };
     LumeMap() = default;
     LumeMap(const LumeMap& o) {
-        if (o.m_capacity > 0) {
-            m_capacity = o.m_capacity;
-            m_nodes = new Node[m_capacity];
-            for (size_t i = 0; i < m_capacity; ++i) {
+        if (o.m_size > 0) {
+            rehash(o.m_capacity);
+            for (size_t i = 0; i < o.m_capacity; ++i) {
                 if (o.m_nodes[i].state == 1) {
-                    new (&m_nodes[i].kv) LumePair<K, V>(o.m_nodes[i].kv);
-                    m_nodes[i].state = 1;
-                    m_size++;
+                    (*this)[o.m_nodes[i].kv.first] = o.m_nodes[i].kv.second;
                 }
             }
         }
@@ -658,7 +693,14 @@ public:
     }
     void append(const T* str, size_t len) {
         if (len == 0 || !str) return;
-        if (m_size + len > m_capacity) grow(m_size + len);
+        if (m_size + len > m_capacity) {
+            bool isInternal = (m_data && str >= m_data && str < m_data + m_size);
+            size_t offset = isInternal ? (size_t)(str - m_data) : 0;
+            grow(m_size + len);
+            if (isInternal) {
+                str = m_data + offset;
+            }
+        }
         for (size_t i = 0; i < len; ++i) m_data[m_size + i] = str[i];
         m_size += len;
         m_data[m_size] = 0;
@@ -904,14 +946,14 @@ public:
 };
 struct LumeMutex {
     SRWLOCK lock = SRWLOCK_INIT;
-    void lock_mutex() { AcquireSRWLockExclusive(&lock); }
-    void unlock_mutex() { ReleaseSRWLockExclusive(&lock); }
+    void lock_mutex() {AcquireSRWLockExclusive(&lock);}
+    void unlock_mutex() {ReleaseSRWLockExclusive(&lock);}
 };
 template<typename Mutex>
 struct LumeLockGuard {
     Mutex& m;
-    LumeLockGuard(Mutex& mut) : m(mut) { m.lock_mutex(); }
-    ~LumeLockGuard() { m.unlock_mutex(); }
+    LumeLockGuard(Mutex& mut) : m(mut) {m.lock_mutex();}
+    ~LumeLockGuard() {m.unlock_mutex();}
 };
 template<typename T>
 class LumeSharedPtr {
@@ -949,11 +991,19 @@ public:
     LumeSharedPtr(LumeSharedPtr&& o) noexcept : cb(o.cb) {o.cb = nullptr;}
     ~LumeSharedPtr() {release();}
     LumeSharedPtr& operator=(const LumeSharedPtr& o) {
-        if (this != &o) { release(); cb = o.cb; add_ref(); }
+        if (this != &o) {
+            release();
+            cb = o.cb;
+            add_ref();
+        }
         return *this;
     }
     LumeSharedPtr& operator=(LumeSharedPtr&& o) noexcept {
-        if (this != &o) {release(); cb = o.cb; o.cb = nullptr;}
+        if (this != &o) {
+            release();
+            cb = o.cb;
+            o.cb = nullptr;
+        }
         return *this;
     }
     LumeSharedPtr& operator=(std::nullptr_t) {
@@ -994,7 +1044,7 @@ public:
         HANDLE hHeap = GetProcessHeap();
         auto* data = (ThreadData<F>*)HeapAlloc(hHeap, 0, sizeof(ThreadData<F>));
         if (data) {
-            new (data) ThreadData<F>{ static_cast<F&&>(f) };
+            new (data) ThreadData<F>{static_cast<F&&>(f)};
             m_handle = CreateThread(nullptr, 0, ThreadProc<F>, data, 0, nullptr);
             if (!m_handle) {
                 data->~ThreadData();
@@ -1002,7 +1052,7 @@ public:
             }
         }
     }
-    ~LumeThread() { detach(); }
+    ~LumeThread() {detach();}
     LumeThread(const LumeThread&) = delete;
     LumeThread& operator=(const LumeThread&) = delete;
     LumeThread(LumeThread&& other) noexcept : m_handle(other.m_handle) {
@@ -1045,60 +1095,16 @@ public:
 };
 template<typename T> T lume_min(T a, T b) {return a < b ? a : b;}
 template<typename T> T lume_max(T a, T b) {return a > b ? a : b;}
-class LumeAction {
-private:
-    struct Concept {
-        virtual ~Concept() {}
-        virtual void invoke() = 0;
-        virtual Concept* clone() const = 0;
-    };
-    template<typename F>
-    struct Model : Concept {
-        F func;
-        Model(F f) : func(static_cast<F&&>(f)) {}
-        void invoke() override {
-            func();
-        }
-        Concept* clone() const override {
-            return new Model<F>(func);
-        }
-    };
-    Concept* ptr = nullptr;
-public:
+struct LumeAction {
+    void (*fn)(void* ctx) = nullptr;
+    void* ctx = nullptr;
     LumeAction() = default;
-    template<typename F>
-    LumeAction(F f) {
-        ptr = new Model<F>(static_cast<F&&>(f));
-    }
-    LumeAction(const LumeAction& o) {
-        if (o.ptr) ptr = o.ptr->clone();
-    }
-    LumeAction(LumeAction&& o) noexcept : ptr(o.ptr) {
-        o.ptr = nullptr;
-    }
-    LumeAction& operator=(const LumeAction& o) {
-        if (this != &o) {
-            if (ptr) delete ptr;
-            ptr = o.ptr ? o.ptr->clone() : nullptr;
-        }
-        return *this;
-    }
-    LumeAction& operator=(LumeAction&& o) noexcept {
-        if (this != &o) {
-            if (ptr) delete ptr;
-            ptr = o.ptr;
-            o.ptr = nullptr;
-        }
-        return *this;
-    }
-    ~LumeAction() {
-        if (ptr) delete ptr;
-    }
+    LumeAction(void (*f)(void*), void* c = nullptr) : fn(f), ctx(c) {}
     void operator()() const {
-        if (ptr) ptr->invoke();
+        if (fn) fn(ctx);
     }
     explicit operator bool() const {
-        return ptr != nullptr;
+        return fn != nullptr;
     }
 };
 using LumeString = LumeBasicString<char>;
@@ -1121,19 +1127,26 @@ inline LumeString lume_to_string(uint64_t val) {
     wsprintfA(buf, "%I64u", val);
     return LumeString(buf);
 }
-LumeWString utf8_to_wstring(const LumeString& str) {
-    if (str.empty()) return L"";
-    int safeSize = (int)(str.size() > 0x7FFFFFFF ? 0x7FFFFFFF : str.size());
-    if (str.size() < 1024) {
-        wchar_t buf[1024];
-        int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), safeSize, buf, 1023);
-        buf[len] = L'\0';
-        return LumeWString(buf, len);
+LumeWString utf8_to_wstring(const char* str, int len = -1) {
+    if (!str || str[0] == '\0' || len == 0) return L"";
+    if (len < 0) {
+        len = 0;
+        while (str[len]) len++;
     }
-    int size_needed = MultiByteToWideChar(CP_UTF8, 0, str.data(), safeSize, NULL, 0);
+    int safeSize = (int)(len > 0x7FFFFFFF ? 0x7FFFFFFF : len);
+    if (safeSize < 1024) {
+        wchar_t buf[1024];
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, str, safeSize, buf, 1023);
+        buf[wlen] = L'\0';
+        return LumeWString(buf, wlen);
+    }
+    int size_needed = MultiByteToWideChar(CP_UTF8, 0, str, safeSize, NULL, 0);
     LumeWString wstrTo(size_needed, 0);
-    MultiByteToWideChar(CP_UTF8, 0, str.data(), safeSize, &wstrTo[0], size_needed);
+    MultiByteToWideChar(CP_UTF8, 0, str, safeSize, &wstrTo[0], size_needed);
     return wstrTo;
+}
+inline LumeWString utf8_to_wstring(const LumeString& str) {
+    return utf8_to_wstring(str.data(), (int)str.size());
 }
 LumeString wstring_to_utf8(const LumeWString& wstr) {
     if (wstr.empty()) return "";
@@ -1142,19 +1155,26 @@ LumeString wstring_to_utf8(const LumeWString& wstr) {
     WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &res[0], size, NULL, NULL);
     return res;
 }
-LumeString fastReadFile(const LumeString& path) {
+LumeString fastReadFile(const char* path) {
+    if (!path || !*path) return "";
     wchar_t wpath[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath, MAX_PATH);
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
     HANDLE hFile = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return "";
     DWORD size = GetFileSize(hFile, NULL);
-    if (size == 0 || size == INVALID_FILE_SIZE) { CloseHandle(hFile); return ""; }
+    if (size == 0 || size == INVALID_FILE_SIZE) {
+        CloseHandle(hFile);
+        return "";
+    }
     LumeString res;
     res.resize(size);
     DWORD bytesRead = 0;
     ReadFile(hFile, res.data(), size, &bytesRead, NULL);
     CloseHandle(hFile);
     return res;
+}
+inline LumeString fastReadFile(const LumeString& path) {
+    return fastReadFile(path.c_str());
 }
 int DrawTextU(HDC hdc, const char* str, int len, RECT* lprc, UINT format) {
     wchar_t buf[4096];
@@ -1349,6 +1369,39 @@ DEF_GL_FUNC(PFNGLDISPATCHCOMPUTEPROC, glDispatchCompute);
 DEF_GL_FUNC(PFNGLMEMORYBARRIERPROC, glMemoryBarrier);
 DEF_GL_FUNC(PFNGLBINDBUFFERBASEPROC, glBindBufferBase);
 DEF_GL_FUNC(PFNGLGETBUFFERSUBDATAPROC, glGetBufferSubData);
+typedef void (APIENTRY* PFNGLBINDBUFFERRANGEPROC)(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+typedef GLuint(APIENTRY* PFNGLGETUNIFORMBLOCKINDEXPROC)(GLuint program, const GLchar* uniformBlockName);
+typedef void (APIENTRY* PFNGLUNIFORMBLOCKBINDINGPROC)(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding);
+typedef void (APIENTRY* GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* userParam);
+typedef void (APIENTRY* PFNGLDEBUGMESSAGECALLBACKPROC)(GLDEBUGPROC callback, const void* userParam);
+typedef void (APIENTRY* PFNGLDEBUGMESSAGECONTROLPROC)(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint* ids, GLboolean enabled);
+typedef void (APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
+typedef void (APIENTRY* PFNGLBLENDEQUATIONPROC)(GLenum mode);
+typedef void (APIENTRY* PFNGLBLENDEQUATIONSEPARATEPROC)(GLenum modeRGB, GLenum modeAlpha);
+typedef void (APIENTRY* PFNGLPATCHPARAMETERIPROC)(GLenum pname, GLint value);
+typedef void (APIENTRY* PFNGLGENSAMPLERSPROC)(GLsizei count, GLuint* samplers);
+typedef void (APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint unit, GLuint sampler);
+typedef void (APIENTRY* PFNGLSAMPLERPARAMETERIPROC)(GLuint sampler, GLenum pname, GLint param);
+typedef void (APIENTRY* PFNGLDELETESAMPLERSPROC)(GLsizei count, const GLuint* samplers);
+typedef void (APIENTRY* PFNGLTEXSTORAGE2DPROC)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
+typedef void (APIENTRY* PFNGLTEXSTORAGE3DPROC)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+typedef void (APIENTRY* PFNGLTEXIMAGE2DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+DEF_GL_FUNC(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange);
+DEF_GL_FUNC(PFNGLGETUNIFORMBLOCKINDEXPROC, glGetUniformBlockIndex);
+DEF_GL_FUNC(PFNGLUNIFORMBLOCKBINDINGPROC, glUniformBlockBinding);
+DEF_GL_FUNC(PFNGLDEBUGMESSAGECALLBACKPROC, glDebugMessageCallback);
+DEF_GL_FUNC(PFNGLDEBUGMESSAGECONTROLPROC, glDebugMessageControl);
+DEF_GL_FUNC(PFNGLBLENDFUNCSEPARATEPROC, glBlendFuncSeparate);
+DEF_GL_FUNC(PFNGLBLENDEQUATIONPROC, glBlendEquation);
+DEF_GL_FUNC(PFNGLBLENDEQUATIONSEPARATEPROC, glBlendEquationSeparate);
+DEF_GL_FUNC(PFNGLPATCHPARAMETERIPROC, glPatchParameteri);
+DEF_GL_FUNC(PFNGLGENSAMPLERSPROC, glGenSamplers);
+DEF_GL_FUNC(PFNGLBINDSAMPLERPROC, glBindSampler);
+DEF_GL_FUNC(PFNGLSAMPLERPARAMETERIPROC, glSamplerParameteri);
+DEF_GL_FUNC(PFNGLDELETESAMPLERSPROC, glDeleteSamplers);
+DEF_GL_FUNC(PFNGLTEXSTORAGE2DPROC, glTexStorage2D);
+DEF_GL_FUNC(PFNGLTEXSTORAGE3DPROC, glTexStorage3D);
+DEF_GL_FUNC(PFNGLTEXIMAGE2DMULTISAMPLEPROC, glTexImage2DMultisample);
 namespace GLLoader {
     static HMODULE hGL = nullptr;
     static bool g_loaded = false;
@@ -1361,7 +1414,7 @@ namespace GLLoader {
         if (!hGL) return false;
         HWND dummyWnd = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
         HDC dummyDC = GetDC(dummyWnd);
-        PIXELFORMATDESCRIPTOR pfd = { sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        PIXELFORMATDESCRIPTOR pfd = {sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32};
         int pf = ChoosePixelFormat(dummyDC, &pfd);
         SetPixelFormat(dummyDC, pf, &pfd);
         HGLRC dummyRC = wglCreateContext(dummyDC);
@@ -1419,6 +1472,22 @@ namespace GLLoader {
         LOAD_PROC(PFNGLMEMORYBARRIERPROC, glMemoryBarrier);
         LOAD_PROC(PFNGLBINDBUFFERBASEPROC, glBindBufferBase);
         LOAD_PROC(PFNGLGETBUFFERSUBDATAPROC, glGetBufferSubData);
+        LOAD_PROC(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange);
+        LOAD_PROC(PFNGLGETUNIFORMBLOCKINDEXPROC, glGetUniformBlockIndex);
+        LOAD_PROC(PFNGLUNIFORMBLOCKBINDINGPROC, glUniformBlockBinding);
+        LOAD_PROC(PFNGLDEBUGMESSAGECALLBACKPROC, glDebugMessageCallback);
+        LOAD_PROC(PFNGLDEBUGMESSAGECONTROLPROC, glDebugMessageControl);
+        LOAD_PROC(PFNGLBLENDFUNCSEPARATEPROC, glBlendFuncSeparate);
+        LOAD_PROC(PFNGLBLENDEQUATIONPROC, glBlendEquation);
+        LOAD_PROC(PFNGLBLENDEQUATIONSEPARATEPROC, glBlendEquationSeparate);
+        LOAD_PROC(PFNGLPATCHPARAMETERIPROC, glPatchParameteri);
+        LOAD_PROC(PFNGLGENSAMPLERSPROC, glGenSamplers);
+        LOAD_PROC(PFNGLBINDSAMPLERPROC, glBindSampler);
+        LOAD_PROC(PFNGLSAMPLERPARAMETERIPROC, glSamplerParameteri);
+        LOAD_PROC(PFNGLDELETESAMPLERSPROC, glDeleteSamplers);
+        LOAD_PROC(PFNGLTEXSTORAGE2DPROC, glTexStorage2D);
+        LOAD_PROC(PFNGLTEXSTORAGE3DPROC, glTexStorage3D);
+        LOAD_PROC(PFNGLTEXIMAGE2DMULTISAMPLEPROC, glTexImage2DMultisample);
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(dummyRC);
         ReleaseDC(dummyWnd, dummyDC);
@@ -1440,35 +1509,34 @@ namespace GLLoader {
 void navigateTo(const LumeString& url);
 void invalidateContent();
 HWND g_mainWnd = nullptr;
+static HFONT g_uiFont = nullptr;
+static HFONT g_consoleFont = nullptr;
 HWND g_addressBar = nullptr;
 HWND g_statusBar = nullptr;
 HWND g_menuBtn = nullptr;
 const int TOOLBAR_H = 65;
 const int STATUS_H = 24;
-#define MAX_LUME_TABS 64
-int g_tabIdx = 0;
-int g_selectedTab = 0;
-int g_tabCount = 1;
-HWND g_tabBtns[MAX_LUME_TABS] = {nullptr};
-HWND g_newTabBtn = nullptr;
 #define ID_ADDR 1001
 #define ID_GO   1002
 #define ID_BACK 1003
 #define ID_FWD  1004
 #define ID_REF  1005
 #define ID_MENU_BTN 1006
-#define IDM_GPU_TOGGLE 1100
+#define IDM_NOSCRIPT 1100
 #define IDM_LUA_HTTP 1101
 #define IDM_LUA_MOUSE 1102
+#define IDM_EXT_HTTP 1103
 #define IDM_HIST_START 2000
 #define IDM_PLUGIN_START 3000
+#define IDM_EXT_START 3500
+#define IDM_THEME_START 5000
 #define WM_UPDATE_CONTENT (WM_USER + 1)
 #define WM_PAGE_LOADED (WM_USER + 2)
 #define WM_NAVIGATE_DEFERRED (WM_USER + 3)
 #define IDT_FRAME_PACING 9999
 static bool g_renderRequested = false;
-extern bool g_opt_gpu;
-bool g_opt_gpu = true;
+bool g_opt_noscript = false;
+bool g_opt_ext_http = true;
 bool g_opt_lua_http = true;
 bool g_opt_lua_mouse = true;
 bool g_opt_plugins = true;
@@ -1482,91 +1550,61 @@ static bool g_domDirty = true;
 static bool g_mouseCaptured = false;
 static int g_captureMode = 0;
 static bool g_ignoreWarpMouse = false;
-static char g_capturedCanvasId[128] = { 0 };
+static char g_capturedCanvasId[128] = {0};
 static int g_capturedCanvasX = 0, g_capturedCanvasY = 0;
 static int g_capturedCanvasW = 0, g_capturedCanvasH = 0;
 static int g_mouseDeltaX = 0, g_mouseDeltaY = 0;
 static int g_mouseWheelDelta = 0;
 static bool g_fullscreenCanvas = false;
-static char g_fullscreenCanvasId[128] = { 0 };
+static char g_fullscreenCanvasId[128] = {0};
 static RECT g_preFullscreenRect = {};
 static LONG_PTR g_preFullscreenStyle = 0;
 HWND g_tabPrevBtn = nullptr;
 HWND g_tabNextBtn = nullptr;
 #define ID_TAB_PREV 4101
 #define ID_TAB_NEXT 4102
-extern HWND g_tabControl;
-void ensureBackbuffer(HDC hdc, int w, int h) {
-    if (g_backDC && g_backW == w && g_backH == h) return;
-    if (g_backDC) {
-        SelectObject(g_backDC, g_backOld);
-        DeleteDC(g_backDC);
-        g_backDC = nullptr;
-    }
-    if (g_backBmp) {
-        DeleteObject(g_backBmp);
-        g_backBmp = nullptr;
-    }
-    g_backDC = CreateCompatibleDC(hdc);
-    g_backBmp = CreateCompatibleBitmap(hdc, w, h);
-    g_backOld = (HBITMAP)SelectObject(g_backDC, g_backBmp);
-    g_backW = w;
-    g_backH = h;
-    g_contentDirty = true;
+namespace PageViewportGL {
+    HWND getHwnd();
+    HDC  getDC();
+    bool makeCurrent();
+    void resize(int w, int h);
 }
-void cleanupBackbuffer() {
-    if (g_backDC) {
-        SelectObject(g_backDC, g_backOld);
-        DeleteDC(g_backDC);
-        g_backDC = nullptr;
-    }
-    if (g_backBmp) {
-        DeleteObject(g_backBmp);
-        g_backBmp = nullptr;
-    }
-    g_backOld = nullptr;
-    g_backW = g_backH = 0;
-}
+void ensureBackbuffer(HDC, int, int) {}
+void cleanupBackbuffer();
 extern int g_tabIdx;
 extern HWND g_tabControl;
-struct TabScope {
-    int oldIdx;
-    TabScope(int newIdx) {
-        oldIdx = g_tabIdx;
-        g_tabIdx = newIdx;
-    }
-    ~TabScope() {
-        g_tabIdx = oldIdx;
-    }
-};
 static bool g_renderPending = false;
 void invalidateDOM() {
-    if (!g_tabControl || g_tabIdx == TabCtrl_GetCurSel(g_tabControl)) {
-        g_domDirty = true;
-        g_contentDirty = true;
-        g_renderPending = true;
-    }
+    g_domDirty = true;
+    g_contentDirty = true;
+    g_renderPending = true;
+    HWND hVp = PageViewportGL::getHwnd();
+    if (hVp) InvalidateRect(hVp, nullptr, FALSE);
+    if (g_mainWnd) InvalidateRect(g_mainWnd, nullptr, FALSE);
 }
 void invalidateContent() {
-    if (!g_tabControl || g_tabIdx == TabCtrl_GetCurSel(g_tabControl)) {
-        g_contentDirty = true;
-        g_renderPending = true;
-    }
+    g_contentDirty = true;
+    g_renderPending = true;
+    HWND hVp = PageViewportGL::getHwnd();
+    if (hVp) InvalidateRect(hVp, nullptr, FALSE);
+    if (g_mainWnd) InvalidateRect(g_mainWnd, nullptr, FALSE);
 }
 void invalidateRect(int x, int y, int w, int h) {
     if (!g_mainWnd) return;
-    RECT r = { x, TOOLBAR_H + y, x + w, TOOLBAR_H + h };
+    RECT r = {x, TOOLBAR_H + y, x + w, TOOLBAR_H + h};
     InvalidateRect(g_mainWnd, &r, FALSE);
 }
 void invalidateGLCanvasRect(int x, int y, int w, int h) {
     if (!g_mainWnd) return;
-    RECT r = { x, TOOLBAR_H + y, x + w, TOOLBAR_H + y + h };
+    RECT r = {x, TOOLBAR_H + y, x + w, TOOLBAR_H + y + h};
     InvalidateRect(g_mainWnd, &r, FALSE);
 }
-void setStatus(const LumeString& t) {
-    if (g_statusBar) SetWindowTextU(g_statusBar, t.c_str());
+void setStatus(const char* t) {
+    if (g_statusBar) SetWindowTextU(g_statusBar, t ? t : "");
 }
-void captureCanvasMouse(const LumeString& canvasId, int mode = 0);
+inline void setStatus(const LumeString& t) {
+    setStatus(t.c_str());
+}
 void releaseMouse() {
     if (g_mouseCaptured) {
         g_mouseCaptured = false;
@@ -1582,32 +1620,40 @@ namespace Script {
 }
 namespace GLCanvas {
     struct GLView;
-    LumeSharedPtr<GLView> find(const LumeString& id);
+    LumeSharedPtr<GLView> find(const char* id);
+    inline LumeSharedPtr<GLView> find(const LumeString& id);
+    LumeSharedPtr<GLView> ensure(const char* id, int w, int h);
+    inline LumeSharedPtr<GLView> ensure(const LumeString& id, int w, int h);
     bool registerClass(HINSTANCE hInst);
     void beginLayoutPass();
     void endLayoutPass();
-    void place(const LumeString& id, int x, int y, int w, int h, int scrollY = 0, int toolbarH = 0);
-    bool beginRender(const LumeString& id, int w, int h);
-    void endRender(const LumeString& id);
-    void refresh(const LumeString& id);
-    void moveToFullscreen(const LumeString& id);
-    void restoreFromFullscreen(const LumeString& id);
+    void place(const char* id, int x, int y, int w, int h, int scrollY = 0, int toolbarH = 0);
+    inline void place(const LumeString& id, int x, int y, int w, int h, int scrollY = 0, int toolbarH = 0);
+    bool beginRender(const char* id, int w, int h);
+    inline bool beginRender(const LumeString& id, int w, int h);
+    void endRender(const char* id);
+    inline void endRender(const LumeString& id);
+    void refresh(const char* id);
+    inline void refresh(const LumeString& id);
+    void moveToFullscreen(const char* id);
+    inline void moveToFullscreen(const LumeString& id);
+    void restoreFromFullscreen(const char* id);
+    inline void restoreFromFullscreen(const LumeString& id);
     void destroyAll();
-    bool getContext(const LumeString& id, HDC* out_hdc, HGLRC* out_hglrc);
+    bool getContext(const char* id, HDC* out_hdc, HGLRC* out_hglrc);
+    inline bool getContext(const LumeString& id, HDC* out_hdc, HGLRC* out_hglrc);
 }
+void captureCanvasMouse(const char* canvasId, int mode = 0);
+inline void captureCanvasMouse(const LumeString& canvasId, int mode = 0);
 void exitFullscreenCanvas() {
     if (!g_fullscreenCanvas) return;
-    LumeString prevId = g_fullscreenCanvasId;
     g_fullscreenCanvas = false;
     g_fullscreenCanvasId[0] = '\0';
     SetWindowLongPtrA(g_mainWnd, GWL_STYLE, g_preFullscreenStyle);
-    SetWindowPos(g_mainWnd, HWND_NOTOPMOST,
-        g_preFullscreenRect.left, g_preFullscreenRect.top,
-        g_preFullscreenRect.right - g_preFullscreenRect.left,
-        g_preFullscreenRect.bottom - g_preFullscreenRect.top,
-        SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetWindowPos(g_mainWnd, HWND_NOTOPMOST, g_preFullscreenRect.left, g_preFullscreenRect.top, g_preFullscreenRect.right - g_preFullscreenRect.left, g_preFullscreenRect.bottom - g_preFullscreenRect.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     ShowWindow(g_addressBar, SW_SHOW);
     ShowWindow(g_statusBar, SW_SHOW);
+    if (g_menuBtn) ShowWindow(g_menuBtn, SW_SHOW);
     HWND hBack = GetDlgItem(g_mainWnd, ID_BACK);
     HWND hFwd = GetDlgItem(g_mainWnd, ID_FWD);
     HWND hRef = GetDlgItem(g_mainWnd, ID_REF);
@@ -1616,9 +1662,9 @@ void exitFullscreenCanvas() {
     if (hFwd)  ShowWindow(hFwd, SW_SHOW);
     if (hRef)  ShowWindow(hRef, SW_SHOW);
     if (hGo)   ShowWindow(hGo, SW_SHOW);
-    if (!prevId.empty()) {
-        GLCanvas::restoreFromFullscreen(prevId);
-    }
+    RECT cr; GetClientRect(g_mainWnd, &cr);
+    SetWindowPos(PageViewportGL::getHwnd(), nullptr, 0, TOOLBAR_H, cr.right, cr.bottom - TOOLBAR_H - STATUS_H, SWP_NOZORDER | SWP_SHOWWINDOW);
+    PageViewportGL::resize(cr.right, cr.bottom - TOOLBAR_H - STATUS_H);
     g_contentDirty = true;
     InvalidateRect(g_mainWnd, nullptr, FALSE);
     invalidateDOM();
@@ -1632,14 +1678,13 @@ void enterFullscreenCanvas(const LumeString& canvasId) {
     HMONITOR hMon = MonitorFromWindow(g_mainWnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoA(hMon, &mi);
+    int monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
     SetWindowLongPtrA(g_mainWnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
-    SetWindowPos(g_mainWnd, HWND_TOPMOST,
-        mi.rcMonitor.left, mi.rcMonitor.top,
-        mi.rcMonitor.right - mi.rcMonitor.left,
-        mi.rcMonitor.bottom - mi.rcMonitor.top,
-        SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetWindowPos(g_mainWnd, HWND_TOPMOST, mi.rcMonitor.left, mi.rcMonitor.top, monW, monH, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     ShowWindow(g_addressBar, SW_HIDE);
     ShowWindow(g_statusBar, SW_HIDE);
+    if (g_menuBtn) ShowWindow(g_menuBtn, SW_HIDE);
     HWND hBack = GetDlgItem(g_mainWnd, ID_BACK);
     HWND hFwd = GetDlgItem(g_mainWnd, ID_FWD);
     HWND hRef = GetDlgItem(g_mainWnd, ID_REF);
@@ -1648,6 +1693,8 @@ void enterFullscreenCanvas(const LumeString& canvasId) {
     if (hFwd)  ShowWindow(hFwd, SW_HIDE);
     if (hRef)  ShowWindow(hRef, SW_HIDE);
     if (hGo)   ShowWindow(hGo, SW_HIDE);
+    SetWindowPos(PageViewportGL::getHwnd(), nullptr, 0, 0, monW, monH, SWP_NOZORDER | SWP_SHOWWINDOW);
+    PageViewportGL::resize(monW, monH);
     GLCanvas::moveToFullscreen(canvasId);
     InvalidateRect(g_mainWnd, nullptr, FALSE);
 }
@@ -1665,7 +1712,7 @@ namespace FontCache {
     HFONT get(int sz, bool b = false, bool i = false, const char* f = "Segoe UI") {
         uint32_t hash = 2166136261u;
         for (const char* p = f; *p; ++p) {hash ^= (uint8_t)*p; hash *= 16777619u;}
-        Key k{ sz, b, i, hash };
+        Key k{sz, b, i, hash};
         uint32_t kh = hash ^ ((uint32_t)sz << 16) ^ (b ? 1 : 0) ^ (i ? 2 : 0);
         if (g_sz >= g_cap / 2) {
             size_t oCap = g_cap; Entry* oTab = g_tab;
@@ -1707,95 +1754,121 @@ namespace FontCache {
     }
 }
 inline bool fast_streq(const char* a, const char* b) {
-    while (*a && *a == *b) {++a; ++b;}
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
     return *a == *b;
 }
+static int g_tabIdx = 0;
+static int g_selectedTab = 0;
+void updateTabTitle(int idx);
+void switchTab(int index);
+void createNewTab(const LumeString& targetUrl = "about:home");
+void closeTab(int index);
 namespace HTP {
 struct Color {
     int r = 255, g = 255, b = 255, a = 255;
+    static inline int charToHexVal(char ch) {
+        int val = ch - '0';
+        if (val > 9) val = (ch & ~0x20) - 'A' + 10;
+        return val & 0xF;
+    }
     static Color fromHex(const char* s) {
         Color c;
         if (!s || !*s) return c;
         if (*s == '#') s++;
-        auto to_hex = [](char ch) -> int {
-            int val = ch - '0';
-            if (val > 9) val = (ch & ~0x20) - 'A' + 10;
-            return val & 0xF;
-            };
         if (s[0] && s[1]) {
-            c.r = (to_hex(s[0]) << 4) | to_hex(s[1]);
+            c.r = (charToHexVal(s[0]) << 4) | charToHexVal(s[1]);
             if (s[2] && s[3]) {
-                c.g = (to_hex(s[2]) << 4) | to_hex(s[3]);
+                c.g = (charToHexVal(s[2]) << 4) | charToHexVal(s[3]);
                 if (s[4] && s[5]) {
-                    c.b = (to_hex(s[4]) << 4) | to_hex(s[5]);
-                    if (s[6] && s[7]) c.a = (to_hex(s[6]) << 4) | to_hex(s[7]);
+                    c.b = (charToHexVal(s[4]) << 4) | charToHexVal(s[5]);
+                    if (s[6] && s[7]) c.a = (charToHexVal(s[6]) << 4) | charToHexVal(s[7]);
                 }
             }
         }
         return c;
     }
-    COLORREF cr() const { return RGB(r, g, b); }
+    COLORREF cr() const {
+        return RGB(r, g, b);
+    }
 };
 enum class EType {
-    PAGE, BLOCK, TEXT, IMAGE, LINK, BUTTON, INPUT_FIELD, DIVIDER, LIST, ITEM, BR, SCRIPT, CANVAS, ROW, COLUMN, GL_CANVAS, LINE, SHAPE, SLIDER, TOGGLE, PARTICLES, UNKNOWN
+    PAGE, BLOCK, TEXT, IMAGE, LINK, BUTTON, INPUT_FIELD, DIVIDER, LIST, ITEM, BR, SCRIPT, CANVAS, ROW, COLUMN, GL_CANVAS, LINE, SHAPE, SLIDER, TOGGLE, PARTICLES, STYLE, SHADER, ICON, UNKNOWN
 };
-struct Props {
-    LumeVector<LumePair<LumeString, LumeString>> d;
-    const char* get(const char* k, const char* def = "") const {
-        for (const auto& pair : d) {
-            if (fast_streq(pair.first.c_str(), k)) return pair.second.c_str();
-        }
-        return def;
+struct Elem;
+namespace HTPStyle {
+    struct Rule {
+        LumeVector<LumePair<LumeString, LumeString>> normal;
+        LumeVector<LumePair<LumeString, LumeString>> hover;
+        LumeVector<LumePair<LumeString, LumeString>> active;
+        LumeVector<LumePair<LumeString, LumeString>> focus;
+    };
+    extern LumeMap<LumeString, Rule> g_namedRules;
+    extern LumeMap<LumeString, Rule> g_tagRules;
+    extern const Elem* g_hoveredElem;
+    extern const Elem* g_activeElem;
+    inline void clear() {
+        g_namedRules.clear();
+        g_tagRules.clear();
+        g_hoveredElem = nullptr;
+        g_activeElem = nullptr;
     }
-    int getInt(const char* k, int def = 0) const {
+}
+struct Props {
+    const Elem* owner = nullptr;
+    LumeVector<LumePair<LumeString, LumeString>> d;
+    LumeVector<LumePair<LumeString, LumeString>> hover;
+    LumeVector<LumePair<LumeString, LumeString>> active;
+    LumeVector<LumePair<LumeString, LumeString>> focus;
+    bool has(const char* k) const {
         for (const auto& pair : d) {
-            if (fast_streq(pair.first.c_str(), k)) {
-                const char* s = pair.second.c_str();
-                int val = 0;
-                bool neg = false;
-                if (*s == '-') { neg = true; s++; }
-                while (*s >= '0' && *s <= '9') {
-                    val = val * 10 + (*s - '0');
-                    s++;
-                }
-                return neg ? -val : val;
+            if (fast_streq(pair.first.c_str(), k)) return true;
+        }
+        return false;
+    }
+    void set(const LumeString& k, const LumeString& v) {
+        for (auto& pair : d) {
+            if (pair.first == k) {
+                pair.second = v;
+                return;
             }
         }
-        return def;
+        d.push_back({ k, v });
+    }
+    const char* get(const char* k, const char* def = "") const;
+    int getInt(const char* k, int def = 0) const {
+        const char* s = get(k, nullptr);
+        if (!s) return def;
+        int val = 0; bool neg = false;
+        if (*s == '-') { neg = true; s++; }
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10 + (*s - '0');
+            s++;
+        }
+        return neg ? -val : val;
     }
     bool getBool(const char* k, bool def = false) const {
-        for (const auto& pair : d) {
-            if (fast_streq(pair.first.c_str(), k)) {
-                const char* s = pair.second.c_str();
-                return (s[0] == 't' || s[0] == '1');
-            }
-        }
-        return def;
+        const char* s = get(k, nullptr);
+        if (!s) return def;
+        return (s[0] == 't' || s[0] == '1');
     }
     int getDimension(const char* k, int parentSize, int def = 0) const {
-        for (const auto& pair : d) {
-            if (fast_streq(pair.first.c_str(), k)) {
-                const char* s = pair.second.c_str();
-                int val = 0;
-                while (*s >= '0' && *s <= '9') {
-                    val = val * 10 + (*s - '0');
-                    s++;
-                }
-                if (*s == '%') {
-                    return (parentSize * val) / 100;
-                }
-                return val;
-            }
+        const char* s = get(k, nullptr);
+        if (!s) return def;
+        int val = 0;
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10 + (*s - '0');
+            s++;
         }
-        return def;
+        if (*s == '%') return (parentSize * val) / 100;
+        return val;
     }
-    Color getColor(const char* k, Color def = { 255,255,255 }) const {
-        for (const auto& pair : d) {
-            if (fast_streq(pair.first.c_str(), k)) {
-                return Color::fromHex(pair.second.c_str());
-            }
-        }
-        return def;
+    Color getColor(const char* k, Color def = { 255, 255, 255 }) const {
+        const char* s = get(k, nullptr);
+        if (!s || !*s) return def;
+        return Color::fromHex(s);
     }
 };
 struct Elem {
@@ -1804,14 +1877,38 @@ struct Elem {
     Props props;
     LumeString scriptCode;
     LumeVector<LumeSharedPtr<Elem>> children;
+    Elem() {props.owner = this;}
 };
+namespace HTPStyle {
+    LumeMap<LumeString, Rule> g_namedRules;
+    LumeMap<LumeString, Rule> g_tagRules;
+    const Elem* g_hoveredElem = nullptr;
+    const Elem* g_activeElem = nullptr;
+}
+inline const char* Props::get(const char* k, const char* def) const {
+    bool isActive = (owner && HTPStyle::g_activeElem == owner);
+    bool isHover = (owner && HTPStyle::g_hoveredElem == owner);
+    if (isActive) {
+        for (const auto& pair : active) {
+            if (fast_streq(pair.first.c_str(), k)) return pair.second.c_str();
+        }
+    }
+    if (isHover || isActive) {
+        for (const auto& pair : hover) {
+            if (fast_streq(pair.first.c_str(), k)) return pair.second.c_str();
+        }
+    }
+    for (const auto& pair : d) {
+        if (fast_streq(pair.first.c_str(), k)) return pair.second.c_str();
+    }
+    return def;
+}
 struct Doc {
     LumeSharedPtr<Elem> root;
     LumeString title;
-    Color bg = {26,26,46};
+    Color bg = { 26,26,46 };
 };
-LumeMap<LumeString, LumeSharedPtr<HTP::Elem>> g_domIdMap_arr[MAX_LUME_TABS];
-#define g_domIdMap HTP::g_domIdMap_arr[g_tabIdx]
+extern LumeMap<LumeString, LumeSharedPtr<HTP::Elem>> g_domIdMap;
 void indexDomTree(LumeSharedPtr<HTP::Elem> node) {
     if (!node) return;
     const char* id = node->props.get("id");
@@ -1840,7 +1937,10 @@ class Parser {
     void skipWS() {
         while (pos < len) {
             char c = src[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { pos++; continue; }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                pos++;
+                continue;
+            }
             if (c == '/' && pos + 1 < len && src[pos + 1] == '/') {
                 while (pos < len && src[pos] != '\n') pos++;
                 continue;
@@ -1896,6 +1996,16 @@ class Parser {
     LumeString readValue() {
         skipWS();
         if (pos < len && src[pos] == '"') return readString();
+        if (pos + 1 < len && src[pos] == '[' && src[pos + 1] == '[') {
+            pos += 2;
+            int start = pos;
+            while (pos + 1 < len && !(src[pos] == ']' && src[pos + 1] == ']')) {
+                pos++;
+            }
+            LumeString r = src.substr(start, pos - start);
+            if (pos + 1 < len) pos += 2;
+            return r;
+        }
         int start = pos;
         const char* p = src.data();
         while (pos < len && p[pos] != ';' && p[pos] != '}') pos++;
@@ -1911,13 +2021,24 @@ class Parser {
         bool inStr = false, inLC = false, inBC = false;
         while (pos < len && depth > 0) {
             char c = src[pos];
-            if (inLC) { if (c == '\n') inLC = false; pos++; continue; }
+            if (inLC) {
+                if (c == '\n') inLC = false;
+                pos++;
+                continue;
+            }
             if (inBC) {
-                if (c == '*' && pos + 1 < len && src[pos + 1] == '/') { inBC = false; pos += 2; continue; }
+                if (c == '*' && pos + 1 < len && src[pos + 1] == '/') {
+                    inBC = false;
+                    pos += 2;
+                    continue;
+                }
                 pos++; continue;
             }
             if (inStr) {
-                if (c == '\\') { pos += 2; continue; }
+                if (c == '\\') {
+                    pos += 2;
+                    continue;
+                }
                 if (c == '"') inStr = false;
                 pos++; continue;
             }
@@ -1948,11 +2069,26 @@ class Parser {
                     continue;
                 }
             }
-            if (c == '"') { inStr = true; pos++; continue; }
-            if (c == '/' && pos + 1 < len && src[pos + 1] == '/') { inLC = true; pos += 2; continue; }
-            if (c == '/' && pos + 1 < len && src[pos + 1] == '*') { inBC = true; pos += 2; continue; }
+            if (c == '"') {
+                inStr = true;
+                pos++;
+                continue;
+            }
+            if (c == '/' && pos + 1 < len && src[pos + 1] == '/') {
+                inLC = true;
+                pos += 2;
+                continue;
+            }
+            if (c == '/' && pos + 1 < len && src[pos + 1] == '*') {
+                inBC = true;
+                pos += 2;
+                continue;
+            }
             if (c == '{') depth++;
-            else if (c == '}') { depth--; if (depth == 0) break; }
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) break;
+            }
             pos++;
         }
         LumeString code = src.substr(start, pos - start);
@@ -1970,7 +2106,7 @@ class Parser {
             if (pos < len && src[pos] == '=') {
                 pos++;
                 skipWS();
-                e->props.d.push_back({ key, readString() });
+                e->props.d.push_back({key, readString()});
             }
             skipWS();
             if (pos < len && src[pos] == ',') pos++;
@@ -1990,7 +2126,7 @@ class Parser {
         if (t == "item") return EType::ITEM;
         if (t == "br") return EType::BR;
         if (t == "script") return EType::SCRIPT;
-        if (t == "canvas") return EType::CANVAS;
+        if (t == "canvas") return EType::GL_CANVAS;
         if (t == "row") return EType::ROW;
         if (t == "column") return EType::COLUMN;
         if (t == "glcanvas") return EType::GL_CANVAS;
@@ -1999,6 +2135,9 @@ class Parser {
         if (t == "slider") return EType::SLIDER;
         if (t == "toggle") return EType::TOGGLE;
         if (t == "particles") return EType::PARTICLES;
+        if (t == "style") return EType::STYLE;
+        if (t == "shader") return EType::SHADER;
+        if (t == "icon") return EType::ICON;
         return EType::UNKNOWN;
     }
     LumeSharedPtr<Elem> parseElement() {
@@ -2027,6 +2166,38 @@ class Parser {
                 auto ch = parseElement();
                 if (ch) e->children.push_back(ch);
             }
+            else if (src[pos] == ':') {
+                pos++;
+                LumeString pseudo = readIdent();
+                skipWS();
+                if (pos < len && src[pos] == '{') {
+                    pos++;
+                    LumeVector<LumePair<LumeString, LumeString>>* target = nullptr;
+                    if (pseudo == "hover") target = &e->props.hover;
+                    else if (pseudo == "active") target = &e->props.active;
+                    else if (pseudo == "focus") target = &e->props.focus;
+
+                    while (pos < len) {
+                        skipWS();
+                        if (pos >= len || src[pos] == '}') {
+                            if (pos < len) pos++;
+                            break;
+                        }
+                        if (IsCharAlphaA(src[pos]) || src[pos] == '_') {
+                            LumeString pk = readIdent();
+                            skipWS();
+                            if (pos < len && src[pos] == ':') {
+                                pos++;
+                                LumeString pv = readValue();
+                                if (target) target->push_back({ pk, pv });
+                                skipWS();
+                                if (pos < len && src[pos] == ';') pos++;
+                            }
+                        }
+                        else pos++;
+                    }
+                }
+            }
             else if (IsCharAlphaA(src[pos]) || src[pos] == '_') {
                 LumeString key = readIdent();
                 skipWS();
@@ -2041,12 +2212,75 @@ class Parser {
         }
         return e;
     }
+private:
+    void collectStyles(LumeSharedPtr<Elem>& e) {
+        if (!e) return;
+        if (e->type == EType::STYLE) {
+            HTPStyle::Rule r;
+            r.normal = e->props.d;
+            r.hover = e->props.hover;
+            r.active = e->props.active;
+            r.focus = e->props.focus;
+            const char* id = e->props.get("id");
+            const char* name = e->props.get("name");
+            const char* tag = e->props.get("tag");
+            if (id && id[0]) HTPStyle::g_namedRules[id] = r;
+            if (name && name[0]) HTPStyle::g_namedRules[name] = r;
+            if (tag && tag[0]) HTPStyle::g_tagRules[tag] = r;
+        }
+        for (auto& c : e->children) collectStyles(c);
+    }
+    static void inheritVec(LumeVector<LumePair<LumeString, LumeString>>& dst, const LumeVector<LumePair<LumeString, LumeString>>& src) {
+        for (const auto& s : src) {
+            bool found = false;
+            for (const auto& d : dst) {
+                if (fast_streq(d.first.c_str(), s.first.c_str())) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) dst.push_back(s);
+        }
+    }
+    void applyStylesToTree(LumeSharedPtr<Elem>& e) {
+        if (!e) return;
+        e->props.owner = e.get();
+        if (e->type != EType::STYLE) {
+            auto tagIt = HTPStyle::g_tagRules.find(e->tag);
+            if (tagIt != HTPStyle::g_tagRules.end()) {
+                inheritVec(e->props.d, tagIt->second.normal);
+                inheritVec(e->props.hover, tagIt->second.hover);
+                inheritVec(e->props.active, tagIt->second.active);
+                inheritVec(e->props.focus, tagIt->second.focus);
+            }
+            const char* styleNames = e->props.get("style");
+            if (styleNames && styleNames[0]) {
+                const char* p = styleNames;
+                while (*p) {
+                    while (*p == ' ' || *p == ',' || *p == '\t') p++;
+                    if (!*p) break;
+                    const char* sStart = p;
+                    while (*p && *p != ' ' && *p != ',' && *p != '\t') p++;
+                    LumeString sName(sStart, p - sStart);
+                    auto sIt = HTPStyle::g_namedRules.find(sName);
+                    if (sIt != HTPStyle::g_namedRules.end()) {
+                        inheritVec(e->props.d, sIt->second.normal);
+                        inheritVec(e->props.hover, sIt->second.hover);
+                        inheritVec(e->props.active, sIt->second.active);
+                        inheritVec(e->props.focus, sIt->second.focus);
+                    }
+                }
+            }
+        }
+        for (auto& c : e->children) applyStylesToTree(c);
+    }
 public:
     Doc parse(const LumeString& source) {
         Doc doc;
         src = source;
         pos = 0;
         len = (int)src.length();
+        HTPStyle::clear();
         auto root = lume_make_shared<Elem>();
         root->type = EType::PAGE;
         root->tag = "root";
@@ -2066,12 +2300,13 @@ public:
             }
             else pos++;
         }
+        collectStyles(root);
+        applyStylesToTree(root);
         doc.root = root;
         return doc;
     }
 };
 }
-#define IDM_THEME_START 5000
 struct LumeTheme {
     LumeString name = "Modern Dark";
     LumeString font_name = "Segoe UI";
@@ -2079,6 +2314,11 @@ struct LumeTheme {
     int tab_radius = 8;
     int btn_radius = 6;
     int tab_width = 150;
+    LumeString theme_id = "";
+    LumeString theme_dir = "";
+    LumeMap<LumeString, LumeString> pages;
+    LumeString startpage_pic = "";
+    LumeString startpage_logo = "";
     HTP::Color tab_bar_bg = {9, 9, 11};
     HTP::Color tab_active_bg = {24, 24, 27};
     HTP::Color tab_active_text = {56, 189, 248};
@@ -2111,8 +2351,15 @@ struct LumeTheme {
         hBrStatus = CreateSolidBrush(status_bg.cr());
         hBrToolbar = CreateSolidBrush(toolbar_bg.cr());
     }
+    ~LumeTheme() {
+        if (hBrAddress) DeleteObject(hBrAddress);
+        if (hBrStatus)  DeleteObject(hBrStatus);
+        if (hBrToolbar) DeleteObject(hBrToolbar);
+        hBrAddress = nullptr;
+        hBrStatus = nullptr;
+        hBrToolbar = nullptr;
+    }
 };
-
 namespace Themes {
     static LumeTheme g_theme;
     static LumeVector<LumeString> g_themeFiles;
@@ -2143,7 +2390,11 @@ namespace Themes {
                 "[address]\nbg = #09090b\ntext = #fafafa\nborder = #2d2d3c\n\n"
                 "[status]\nbg = #09090b\ntext = #a1a1aa\n";
             HANDLE h = CreateFileA(darkPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, darkContent, lstrlenA(darkContent), &w, NULL); CloseHandle(h); }
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD w;
+                WriteFile(h, darkContent, lstrlenA(darkContent), &w, NULL);
+                CloseHandle(h);
+            }
         }
         if (GetFileAttributesA(winPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             const char* winContent =
@@ -2156,28 +2407,32 @@ namespace Themes {
                 "[address]\nbg = #ffffff\ntext = #000000\nborder = #808080\n\n"
                 "[status]\nbg = #c0c0c0\ntext = #000000\n";
             HANDLE h = CreateFileA(winPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, winContent, lstrlenA(winContent), &w, NULL); CloseHandle(h); }
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD w;
+                WriteFile(h, winContent, lstrlenA(winContent), &w, NULL);
+                CloseHandle(h);
+            }
         }
+    }
+    static inline LumeString parseThemeVal(const LumeString& line) {
+        size_t eq = line.find('=');
+        if (eq == LumeString::npos) return "";
+        LumeString v = line.substr(eq + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '"')) v.erase(v.begin());
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '"')) v.pop_back();
+        return v;
+    }
+    static inline LumeString parseThemeKey(const LumeString& line) {
+        size_t eq = line.find('=');
+        if (eq == LumeString::npos) return "";
+        LumeString k = line.substr(0, eq);
+        while (!k.empty() && (k.front() == ' ' || k.front() == '\t')) k.erase(k.begin());
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        return k;
     }
     bool loadThemeFile(const LumeString& fullPath, LumeTheme& outTheme) {
         LumeString src = fastReadFile(fullPath);
         if (src.empty()) return false;
-        auto getVal = [](const LumeString& line) -> LumeString {
-            size_t eq = line.find('=');
-            if (eq == LumeString::npos) return "";
-            LumeString v = line.substr(eq + 1);
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '"')) v.erase(v.begin());
-            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '"')) v.pop_back();
-            return v;
-            };
-        auto getKey = [](const LumeString& line) -> LumeString {
-            size_t eq = line.find('=');
-            if (eq == LumeString::npos) return "";
-            LumeString k = line.substr(0, eq);
-            while (!k.empty() && (k.front() == ' ' || k.front() == '\t')) k.erase(k.begin());
-            while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
-            return k;
-            };
         size_t pos = 0;
         LumeString sec = "";
         while (pos < src.length()) {
@@ -2191,8 +2446,8 @@ namespace Themes {
                 sec = line.substr(1, line.length() - 2);
                 continue;
             }
-            LumeString k = getKey(line);
-            LumeString v = getVal(line);
+            LumeString k = parseThemeKey(line);
+            LumeString v = parseThemeVal(line);
             if (sec == "theme") {
                 if (k == "name") outTheme.name = v;
                 else if (k == "font_name") outTheme.font_name = v;
@@ -2200,6 +2455,13 @@ namespace Themes {
                 else if (k == "tab_radius") outTheme.tab_radius = StrToIntA(v.c_str());
                 else if (k == "btn_radius") outTheme.btn_radius = StrToIntA(v.c_str());
                 else if (k == "tab_width") outTheme.tab_width = StrToIntA(v.c_str());
+            }
+            else if (sec == "pages") {
+                outTheme.pages[k] = v;
+            }
+            else if (sec == "startpage") {
+                if (k == "main_pic") outTheme.startpage_pic = v;
+                else if (k == "LUME" || k == "logo_color") outTheme.startpage_logo = v;
             }
             else if (sec == "tabs") {
                 if (k == "bar_bg") outTheme.tab_bar_bg = HTP::Color::fromHex(v.c_str());
@@ -2231,8 +2493,30 @@ namespace Themes {
                 else if (k == "text") outTheme.status_text = HTP::Color::fromHex(v.c_str());
             }
         }
+        size_t ls = fullPath.find_last_of("\\/");
+        outTheme.theme_dir = (ls != LumeString::npos) ? fullPath.substr(0, ls + 1) : "";
+        LumeString fname = (ls != LumeString::npos) ? fullPath.substr(ls + 1) : fullPath;
+        size_t dot = fname.find_last_of('.');
+        outTheme.theme_id = (dot != LumeString::npos) ? fname.substr(0, dot) : fname;
         outTheme.updateBrushes();
         return true;
+    }
+    LumeString getThemePagePath(const LumeString& pageName) {
+        auto it = g_theme.pages.find(pageName);
+        if (it == g_theme.pages.end()) return "";
+        LumeString rel = it->second;
+        LumeString tDir = getThemesDir();
+        if (!g_theme.theme_id.empty()) {
+            LumeString p = tDir + "pages\\" + g_theme.theme_id + "\\" + rel;
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+        }
+        LumeString p_pages = tDir + "pages\\" + rel;
+        if (GetFileAttributesA(p_pages.c_str()) != INVALID_FILE_ATTRIBUTES) return p_pages;
+        LumeString p_root = g_theme.theme_dir + rel;
+        if (GetFileAttributesA(p_root.c_str()) != INVALID_FILE_ATTRIBUTES) return p_root;
+        if (GetFileAttributesA(rel.c_str()) != INVALID_FILE_ATTRIBUTES) return rel;
+
+        return "";
     }
     void scanThemes() {
         createDefaultThemesIfEmpty();
@@ -2290,7 +2574,6 @@ namespace Net {
                     u.proto = "http";
                 if (uc.dwHostNameLength > 0)
                     u.host = wstring_to_utf8(LumeWString(uc.lpszHostName, uc.dwHostNameLength));
-
                 if (uc.dwUrlPathLength > 0)
                     u.path = wstring_to_utf8(LumeWString(uc.lpszUrlPath, uc.dwUrlPathLength));
                 else
@@ -2306,70 +2589,81 @@ namespace Net {
             return u;
         }
     };
-struct Resp {
-    int code = 0;
-    LumeString body, error;
-    bool ok = false;
-};
-Resp fetch(const URL& url, bool verifyCert = false) {
-    Resp resp;
-    wchar_t whost[1024];
-    MultiByteToWideChar(CP_UTF8, 0, url.host.c_str(), -1, whost, 1024);
-    wchar_t wpath[2048];
-    MultiByteToWideChar(CP_UTF8, 0, url.path.c_str(), -1, wpath, 2048);
-    HINTERNET hSession = WinHttpOpen(L"Lume Browser Engine", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        resp.error = "WinHttpOpen failed";
-        return resp;
-    }
-    HINTERNET hConnect = WinHttpConnect(hSession, whost, url.port, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        resp.error = "WinHttpConnect failed";
-        return resp;
-    }
-    DWORD flags = (url.proto == "https") ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hRequest) {
+    struct Resp {
+        int code = 0;
+        LumeString body, error;
+        bool ok = false;
+    };
+    Resp fetchEx(const URL& url, const LumeString& method, const LumeString& headers, const LumeString& postData, bool verifyCert = false) {
+        Resp resp;
+        wchar_t whost[1024];
+        MultiByteToWideChar(CP_UTF8, 0, url.host.c_str(), -1, whost, 1024);
+        wchar_t wpath[2048];
+        MultiByteToWideChar(CP_UTF8, 0, url.path.c_str(), -1, wpath, 2048);
+        LumeWString wmethod = utf8_to_wstring(method);
+        HINTERNET hSession = WinHttpOpen(L"Lume Browser Engine", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) {
+            resp.error = "WinHttpOpen failed";
+            return resp;
+        }
+        HINTERNET hConnect = WinHttpConnect(hSession, whost, url.port, 0);
+        if (!hConnect) {
+            WinHttpCloseHandle(hSession);
+            resp.error = "WinHttpConnect failed";
+            return resp;
+        }
+        DWORD flags = (url.proto == "https") ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, wmethod.c_str(), wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (!hRequest) {
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            resp.error = "WinHttpOpenRequest failed";
+            return resp;
+        }
+        if (flags & WINHTTP_FLAG_SECURE) {
+            if (!verifyCert) {
+                DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+            }
+        }
+        LumeWString wheaders = utf8_to_wstring(headers);
+        const wchar_t* pHeaders = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wheaders.c_str();
+        DWORD hLen = headers.empty() ? 0 : (DWORD)wheaders.length();
+        LPVOID pData = postData.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)postData.data();
+        DWORD dLen = (DWORD)postData.size();
+        bool bResults = WinHttpSendRequest(hRequest, pHeaders, hLen, pData, dLen, dLen, 0);
+        if (bResults) bResults = WinHttpReceiveResponse(hRequest, NULL);
+        if (bResults) {
+            DWORD dwStatusCode = 0;
+            DWORD dwSize = sizeof(dwStatusCode);
+            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &dwStatusCode, &dwSize, WINHTTP_NO_HEADER_INDEX);
+            resp.code = dwStatusCode;
+            resp.ok = (resp.code >= 200 && resp.code < 400);
+            DWORD dwDownloaded = 0;
+            do {
+                dwSize = 0;
+                if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
+                if (dwSize == 0) break;
+                LumeVector<char> buffer(dwSize);
+                if (WinHttpReadData(hRequest, (LPVOID)buffer.data(), dwSize, &dwDownloaded)) {
+                    resp.body.append(buffer.data(), dwDownloaded);
+                }
+            } while (dwSize > 0);
+        }
+        else {
+            resp.error = "HTTP Connection failed";
+        }
+        WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        resp.error = "WinHttpOpenRequest failed";
         return resp;
     }
-    if (flags & WINHTTP_FLAG_SECURE) {
-        if (!verifyCert) {
-            DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-        }
+    inline Resp fetch(const URL& url, bool verifyCert = false) {
+        return fetchEx(url, "GET", "", "", verifyCert);
     }
-    bool bResults = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (bResults) bResults = WinHttpReceiveResponse(hRequest, NULL);
-    if (bResults) {
-        DWORD dwStatusCode = 0;
-        DWORD dwSize = sizeof(dwStatusCode);
-        WinHttpQueryHeaders(hRequest,WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&dwStatusCode,&dwSize,WINHTTP_NO_HEADER_INDEX);
-        resp.code = dwStatusCode;
-        resp.ok = (resp.code >= 200 && resp.code < 400);
-        DWORD dwDownloaded = 0;
-        do {
-            dwSize = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
-            if (dwSize == 0) break;
-            LumeVector<char> buffer(dwSize);
-            if (WinHttpReadData(hRequest, (LPVOID)buffer.data(), dwSize, &dwDownloaded)) {
-                resp.body.append(buffer.data(), dwDownloaded);
-            }
-        } while (dwSize > 0);
+    inline Resp fetchUrl(const LumeString& u) {
+        return fetch(URL::parse(u));
     }
-    else {
-        resp.error = "HTTP Connection failed";
-    }
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return resp;
-}
-Resp fetchUrl(const LumeString& u) {return fetch(URL::parse(u));}
 }
 namespace AsyncNet {
     struct DLState {
@@ -2396,7 +2690,7 @@ namespace AsyncNet {
         }
         {
             LumeLockGuard<LumeMutex> lock(g_dlMutex);
-            g_downloads[urlStr] = { 0, "", 0, 0 };
+            g_downloads[urlStr] = {0, "", 0, 0};
         }
         LumeThread::RunAsync([urlStr, filename]() {
             Net::URL url = Net::URL::parse(urlStr);
@@ -2457,10 +2751,18 @@ namespace AsyncNet {
                     return;
                 }
                 DWORD dwSize = 0, dwDownloaded = 0;
+                bool downloadFailed = false;
                 do {
-                    if (InterlockedCompareExchange(&g_isShuttingDown, 0, 0) != 0) break;
-                    if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
+                    if (InterlockedCompareExchange(&g_isShuttingDown, 0, 0) != 0) {
+                        downloadFailed = true;
+                        break;
+                    }
+                    if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) {
+                        downloadFailed = true;
+                        break;
+                    }
                     if (dwSize == 0) break;
+
                     LumeVector<char> buffer(dwSize);
                     if (WinHttpReadData(hRequest, (LPVOID)buffer.data(), dwSize, &dwDownloaded)) {
                         DWORD bytesWritten = 0;
@@ -2468,8 +2770,21 @@ namespace AsyncNet {
                         LumeLockGuard<LumeMutex> lock(g_dlMutex);
                         g_downloads[urlStr].downloadedBytes += dwDownloaded;
                     }
+                    else {
+                        downloadFailed = true;
+                        break;
+                    }
                 } while (dwSize > 0);
                 CloseHandle(hFile);
+                if (downloadFailed) {
+                    DeleteFileW(wOutPath.c_str());
+                    setError();
+                }
+                else {
+                    LumeLockGuard<LumeMutex> lock(g_dlMutex);
+                    g_downloads[urlStr].status = 1;
+                    g_downloads[urlStr].localPath = outPath;
+                }
                 {
                     LumeLockGuard<LumeMutex> lock(g_dlMutex);
                     g_downloads[urlStr].status = 1;
@@ -2491,10 +2806,7 @@ namespace WasmEngine {
     int call(int inst_id, const char* func, int num_args, unsigned __int64* args, int num_results, unsigned __int64* results);
 }
 namespace Bindings {
-    extern LumeMap<LumeString, LumeString> g_texts_arr[];
-    #ifndef g_texts
-    #define g_texts g_texts_arr[g_tabIdx]
-    #endif
+    extern LumeMap<LumeString, LumeString> g_texts;
     void alert(const char* msg);
     void navigate(const char* url);
     void refresh();
@@ -2526,31 +2838,42 @@ namespace Bindings {
     const char* get_input(const char* id);
     void set_input(const char* id, const char* t);
     void http_request(const char* url, LumeString& out_body, int& out_code);
-    void cv_clear(const char* id, const char* color_hex);
-    void cv_rect(const char* id, int x, int y, int w, int h, const char* color_hex);
-    void cv_circle(const char* id, int cx, int cy, int r, const char* color_hex);
-    void cv_line(const char* id, int x1, int y1, int x2, int y2, const char* color_hex, int t);
-    void cv_text(const char* id, int x, int y, const char* txt, int sz, const char* color_hex);
+    void http_request(const char* url, LumeString& out_body, int& out_code, const char* method, const char* headers, const char* body);
     void reset();
 }
 namespace Script {
     extern lua_State* g_L;
     void exec(const LumeString& code);
 }
-extern HTP::Doc g_docs[];
-#ifndef g_doc
-#define g_doc g_docs[g_tabIdx]
-#endif
 #define SAFE_PLUGIN_CALL(call, error_msg) \
     __try { \
         call; \
     } __except (EXCEPTION_EXECUTE_HANDLER) { \
         consoleLog(LumeString("[PLUGIN EXCEPT] ") + error_msg); \
     }
+namespace HTP {
+    extern LumeMap<LumeString, LumeSharedPtr<HTP::Elem>> g_domIdMap;
+}
+using HTP::g_domIdMap;
+extern HTP::Doc g_doc;
+extern LumeString g_curUrl;
+struct TabContext;
+extern LumeVector<TabContext*> g_tabs;
+bool removeNodeRecursive(LumeSharedPtr<HTP::Elem> parent, const LumeString& targetId) {
+    if (!parent) return false;
+    for (size_t i = 0; i < parent->children.size(); ++i) {
+        if (parent->children[i]->props.get("id") == targetId) {
+            parent->children.erase(parent->children.begin() + i);
+            return true;
+        }
+        if (removeNodeRecursive(parent->children[i], targetId)) {
+            return true;
+        }
+    }
+    return false;
+}
 namespace Plugins {
     LumeMap<LumeString, CustomProtocolHandler> g_protocols;
-    CustomProtocolHandler* g_activeProtocol_arr[MAX_LUME_TABS] = {nullptr};
-    #define g_activeProtocol g_activeProtocol_arr[g_tabIdx]
     void hostRegisterProtocolEngine(CustomProtocolHandler handler) {
         g_protocols[handler.scheme] = handler;
     }
@@ -2601,10 +2924,9 @@ namespace Plugins {
     }
     LumeMap<LumeString, CustomTagHandler> g_customTags;
     LumeMap<LumeString, CustomPageHandler> g_customPages;
-    CustomPageHandler* g_activeCustomEngine_arr[MAX_LUME_TABS] = { nullptr };
-    void* g_activeCustomPageContext_arr[MAX_LUME_TABS] = { nullptr };
-    #define g_activeCustomEngine g_activeCustomEngine_arr[g_tabIdx]
-    #define g_activeCustomPageContext g_activeCustomPageContext_arr[g_tabIdx]
+    CustomPageHandler* g_activeCustomEngine = nullptr;
+    CustomProtocolHandler* g_activeProtocol = nullptr;
+    void* g_activeCustomPageContext = nullptr;
     const char* hostGetNodeProp(HTP_NodeHandle node, const char* key, const char* def) {
         if (!node) return def;
         auto e = (HTP::Elem*)node;
@@ -2651,8 +2973,8 @@ namespace Plugins {
     }
     static HTP_NodeHandle hostGetNodeById(const char* id) {
         if (!id || !id[0]) return nullptr;
-        auto it = g_domIdMap.find(id);
-        return (it != g_domIdMap.end()) ? (HTP_NodeHandle)it->second.get() : nullptr;
+        auto it = HTP::g_domIdMap.find(id);
+        return (it != HTP::g_domIdMap.end()) ? (HTP_NodeHandle)it->second.get() : nullptr;
     }
     static void hostSetNodeTextFast(HTP_NodeHandle node, const char* text) {
         if (!node || !text) return;
@@ -2672,28 +2994,7 @@ namespace Plugins {
         if (!found) e->props.d.push_back({"content", text});
         invalidateDOM();
     }
-    void reboot() {
-        g_onResetCallbacks.clear();
-        g_frameCallbacks.clear();
-        g_scriptEngines.clear();
-        g_protocols.clear();
-        g_customTags.clear();
-        g_customPages.clear();
-        for (int i = 0; i < MAX_LUME_TABS; i++) {
-            if (g_activeCustomEngine_arr[i] && g_activeCustomPageContext_arr[i]) {
-                SAFE_PLUGIN_CALL(
-                    g_activeCustomEngine_arr[i]->free_page(g_activeCustomPageContext_arr[i]),
-                    "Crash intercepted in plugin free_page!"
-                );
-            }
-            if (g_activeProtocol_arr[i] && g_activeCustomPageContext_arr[i]) {
-                g_activeProtocol_arr[i]->free_page(g_activeCustomPageContext_arr[i]);
-            }
-            g_activeCustomEngine_arr[i] = nullptr;
-            g_activeProtocol_arr[i] = nullptr;
-            g_activeCustomPageContext_arr[i] = nullptr;
-        }
-    }
+    void reboot();
     static HTP_NodeHandle hostGetDomRoot() {return g_doc.root.get();}
     static int hostGetNodeChildrenCount(HTP_NodeHandle node) {
         if (!node) return 0;
@@ -2716,7 +3017,7 @@ namespace Plugins {
                 break;
             }
         }
-        if (!found) e->props.d.push_back({ key, val });
+        if (!found) e->props.d.push_back({key, val});
         if (fast_streq(key, "content")) {
             const char* id = e->props.get("id", "");
             if (id[0] != '\0') {
@@ -2760,12 +3061,10 @@ namespace Plugins {
         return Bindings::window_active() ? 1 : 0;
     }
     static void host_register_click_handler(const char* id, void(*cb)(void*), void* ctx) {
-        LumeString sid = id;
-        Bindings::on_click(id, LumeAction([sid, cb, ctx]() {if (cb) cb(ctx);}));
+        Bindings::on_click(id, LumeAction(cb, ctx));
     }
     static void host_register_right_click_handler(const char* id, void(*cb)(void*), void* ctx) {
-        LumeString sid = id;
-        Bindings::on_right_click(id, LumeAction([sid, cb, ctx]() { if (cb) cb(ctx); }));
+        Bindings::on_right_click(id, LumeAction(cb, ctx));
     }
     static void host_lua_setglobal(lua_State* L, const char* name) {
         if (!g_currentPluginNamespace.empty()) {
@@ -2907,13 +3206,27 @@ namespace Plugins {
         if (!node || !key) return def;
         return hostGetNodeProp(node, key, def);
     }
+    namespace PluginServices {
+        static LumeMap<LumeString, void*> g_services;
+        int hostPublishService(const char* name, void* service_table) {
+            if (!name || !service_table) return 0;
+            g_services[name] = service_table;
+            consoleLog(LumeString("[ServiceRegistry] Registered service: ") + name);
+            return 1;
+        }
+        void* hostGetService(const char* name) {
+            if (!name) return nullptr;
+            auto it = g_services.find(name);
+            return (it != g_services.end()) ? it->second : nullptr;
+        }
+    }
     void initHostAPI() {
         g_hostAPI.get_main_hwnd = hostGetMainHwnd;
         g_hostAPI.invalidate_content = Bindings::refresh;
         g_hostAPI.set_status = hostSetStatus;
         g_hostAPI.navigate_to = Bindings::navigate;
         g_hostAPI.alert = Bindings::alert;
-        g_hostAPI.api_version = 3;
+        g_hostAPI.api_version = 4;
         g_hostAPI.p_luaL_checknumber = luaL_checknumber;
         g_hostAPI.p_luaL_checkinteger = luaL_checkinteger;
         g_hostAPI.p_luaL_optinteger = luaL_optinteger;
@@ -2953,6 +3266,7 @@ namespace Plugins {
         g_hostAPI.gl_place = hostGlPlace;
         g_hostAPI.gl_get_context = hostGlGetContext;
         g_hostAPI.wasm_load = hostWasmLoad;
+        g_hostAPI.wasm_call = hostWasmCall;
         g_hostAPI.b_set_prop = Bindings::set_prop;
         g_hostAPI.b_set_inner_htp = Bindings::set_inner_htp;
         g_hostAPI.b_set_text = Bindings::set_text;
@@ -2981,14 +3295,7 @@ namespace Plugins {
         g_hostAPI.b_set_input = Bindings::set_input;
         g_hostAPI.b_http_request = host_http_request;
         g_hostAPI.b_free_string = host_free_string;
-        g_hostAPI.b_cv_clear = Bindings::cv_clear;
-        g_hostAPI.b_cv_rect = Bindings::cv_rect;
-        g_hostAPI.b_cv_circle = Bindings::cv_circle;
-        g_hostAPI.b_cv_line = Bindings::cv_line;
-        g_hostAPI.b_cv_text = Bindings::cv_text;
         g_hostAPI.register_frame_hook = hostRegisterFrameHook;
-        g_hostAPI.get_node_by_id = hostGetNodeById;
-        g_hostAPI.set_node_text_fast = hostSetNodeTextFast;
         g_hostAPI.exec_script = hostExecScript;
         g_hostAPI.set_page_title = hostSetPageTitle;
         g_hostAPI.get_time = hostGetTime;
@@ -2997,7 +3304,18 @@ namespace Plugins {
         g_hostAPI.read_file = hostReadFile;
         g_hostAPI.clipboard_set = hostClipboardSet;
         g_hostAPI.clipboard_get = hostClipboardGet;
-        g_hostAPI.wasm_call = hostWasmCall;
+        g_hostAPI.publish_service = PluginServices::hostPublishService;
+        g_hostAPI.get_service = PluginServices::hostGetService;
+        g_hostAPI.remove_node_by_id = [](const char* id) -> int {
+            if (!id || !g_doc.root) return 0;
+            HTP::g_domIdMap.erase(id);
+            Bindings::g_texts.erase(id);
+            if (removeNodeRecursive(g_doc.root, id)) {
+                invalidateDOM();
+                return 1;
+            }
+            return 0;
+        };
     }
     void discoverPlugins() {
         wchar_t ep[MAX_PATH] = {};
@@ -3027,6 +3345,39 @@ namespace Plugins {
         } while (FindNextFileW(hf, &fd));
         FindClose(hf);
     }
+    void rescanPlugins() {
+        wchar_t ep[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, ep, MAX_PATH);
+        LumeWString dir = ep;
+        auto ls = dir.find_last_of(L"\\/");
+        dir = (ls != LumeWString::npos) ? dir.substr(0, ls + 1) : L".\\";
+        LumeWString pd = dir + L"plugins\\";
+        CreateDirectoryW(pd.c_str(), nullptr);
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hf = FindFirstFileW((pd + L"*.dll").c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            LumeString name = wstring_to_utf8(fd.cFileName);
+            bool alreadyExists = false;
+            for (const auto& p : g_plugins) {
+                if (p.name == name) {
+                    alreadyExists = true;
+                    break;
+                }
+            }
+            if (alreadyExists) continue;
+            LoadedPlugin p;
+            p.name = name;
+            LumeWString fullWPath = pd + fd.cFileName;
+            p.path = wstring_to_utf8(fullWPath);
+            p.hModule = nullptr;
+            p.initFn = nullptr;
+            p.enabled = false;
+            g_plugins.push_back(p);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
     void initAllPlugins(lua_State* L) {
         if (!L) return;
         for (auto& p : g_plugins) {
@@ -3043,16 +3394,24 @@ namespace Plugins {
                 }
             }
         }
+        for (auto& p : g_plugins) {
+            if (!p.enabled || !p.hModule) continue;
+            auto postInit = (void(*)(LumeHostAPI*))GetProcAddress(p.hModule, "lume_plugin_post_init");
+            if (postInit) {
+                SAFE_PLUGIN_CALL(
+                    postInit(&g_hostAPI),
+                    LumeString("Crash in plugin post_init: ") + p.name
+                );
+            }
+        }
         for (auto& dp : g_dynPlugins) {
-            if (!dp.enabled) continue;
-            if (dp.hModule) {
-                auto initFn = (lume_plugin_init_fn)GetProcAddress(dp.hModule, "lume_plugin_init");
-                if (initFn) {
-                    LumeString shortName = dp.url.substr(dp.url.find_last_of('/') + 1);
-                    g_currentPluginNamespace = extractPluginNamespace(shortName);
-                    initFn(L, &g_hostAPI);
-                    g_currentPluginNamespace.clear();
-                }
+            if (!dp.enabled || !dp.hModule) continue;
+            auto initFn = (lume_plugin_init_fn)GetProcAddress(dp.hModule, "lume_plugin_init");
+            if (initFn) {
+                LumeString shortName = dp.url.substr(dp.url.find_last_of('/') + 1);
+                g_currentPluginNamespace = extractPluginNamespace(shortName);
+                initFn(L, &g_hostAPI);
+                g_currentPluginNamespace.clear();
             }
         }
     }
@@ -3072,122 +3431,6 @@ namespace Plugins {
                 ++it;
             }
         }
-    }
-    bool loadFromNet(const LumeString& url, const LumeString& originUrl, lua_State* L) {
-        LumeString expectedHash = "";
-        LumeString fetchUrl = url;
-        size_t hashPos = url.find("#sha256=");
-        if (hashPos != LumeString::npos) {
-            expectedHash = url.substr(hashPos + 8);
-            fetchUrl = url.substr(0, hashPos);
-        }
-        for (const auto& dp : g_dynPlugins) {
-            if (dp.url == fetchUrl) return true;
-        }
-        int trust = 3;
-        if (fetchUrl.find("..") != LumeString::npos ||
-            fetchUrl.find("%2e") != LumeString::npos ||
-            fetchUrl.find("%2E") != LumeString::npos) {
-            trust = 3;
-        }
-        else {
-            if (fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/main/plugins/aaOfficial/") == 0 ||
-                fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/refs/heads/main/plugins/aaOfficial/") == 0 ||
-                fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/main/plugins/Community/") == 0 ||
-                fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/refs/heads/main/plugins/Community/") == 0 ||
-                fetchUrl.find("https://github.com/Lume-corp/LumeSources/raw/refs/heads/main/plugins/aaOfficial/") == 0 ||
-                fetchUrl.find("https://github.com/Lume-corp/LumeSources/raw/refs/heads/main/plugins/Community/") == 0) {
-                trust = 0;
-            }
-            else if (fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/main/plugins/aaOfficialUnsafe/") == 0 ||
-                fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/refs/heads/main/plugins/aaOfficialUnsafe/") == 0 ||
-                fetchUrl.find("https://github.com/Lume-corp/LumeSources/raw/refs/heads/main/plugins/aaOfficialUnsafe/") == 0) {
-                trust = 1;
-            }
-            else if (fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/main/plugins/CommunityUnsafe/") == 0 ||
-                fetchUrl.find("https://raw.githubusercontent.com/Lume-corp/LumeSources/refs/heads/main/plugins/CommunityUnsafe/") == 0 ||
-                fetchUrl.find("https://github.com/Lume-corp/LumeSources/raw/refs/heads/main/plugins/CommunityUnsafe/") == 0) {
-                trust = 2;
-            }
-        }
-        bool isUnsafe = (trust > 0);
-        if (trust == 1 || trust == 2) {
-            LumeString msg = "Do you want to download and load this UNSAFE plugin?\n\nURL: " + fetchUrl + "\n\nIt requires elevated privileges.";
-            if (MessageBoxA(g_mainWnd, msg.c_str(), "Unsafe Plugin Warning", MB_YESNO | MB_ICONWARNING) != IDYES) return false;
-        }
-        else if (trust == 3) {
-            LumeString msg = "WARNING: This plugin is NOT from the official Lume repository!\n\nURL: " + fetchUrl;
-            if (MessageBoxA(g_mainWnd, msg.c_str(), "Unknown Origin Plugin", MB_YESNO | MB_ICONERROR) != IDYES) return false;
-        }
-        bool strictSSL = (trust == 0);
-        auto resp = Net::fetch(Net::URL::parse(fetchUrl), strictSSL);
-        if (!resp.ok || resp.body.empty()) {
-            MessageBoxA(g_mainWnd, "Failed to download plugin.", "Download Error", MB_OK | MB_ICONERROR);
-            return false;
-        }
-        if (trust == 0 && !expectedHash.empty()) {
-            HCRYPTPROV hProv = 0;
-            HCRYPTHASH hHash = 0;
-            bool hashOk = false;
-            if (CryptAcquireContextA(&hProv, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
-                if (CryptCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash)) {
-                    if (CryptHashData(hHash, (const BYTE*)resp.body.data(), (DWORD)resp.body.size(), 0)) {
-                        BYTE hashData[32];
-                        DWORD hashLen = 32;
-                        if (CryptGetHashParam(hHash, HP_HASHVAL, hashData, &hashLen, 0)) {
-                            char hexStr[65];
-                            for (int i = 0; i < 32; i++) wsprintfA(&hexStr[i * 2], "%02x", hashData[i]);
-                            hashOk = true;
-                            for (int i = 0; i < 64 && expectedHash[i] != '\0'; i++) {
-                                char c1 = hexStr[i];
-                                char c2 = expectedHash[i];
-                                if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
-                                if (c1 != c2) { hashOk = false; break; }
-                            }
-                        }
-                    }
-                    CryptDestroyHash(hHash);
-                }
-                CryptReleaseContext(hProv, 0);
-            }
-            if (!hashOk) {
-                MessageBoxA(g_mainWnd, "SECURITY ERROR: SHA256 integrity mismatch for automatic plugin!\n\nConnection might be compromised.", "Integrity Error", MB_OK | MB_ICONERROR);
-                return false;
-            }
-        }
-        char tempPath[MAX_PATH];
-        GetTempPathA(MAX_PATH, tempPath);
-        static volatile LONG pluginCounter = 0;
-        LumeString fileName = "lume_dyn_" + lume_to_string(GetTickCount64()) + "_" + lume_to_string(InterlockedIncrement(&pluginCounter)) + ".dll";
-        LumeString fullPath = LumeString(tempPath) + fileName;
-        LumeWString wFullPath = utf8_to_wstring(fullPath);
-        HANDLE hFile = CreateFileW(wFullPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) return false;
-        DWORD bytesWritten = 0;
-        WriteFile(hFile, resp.body.data(), (DWORD)resp.body.size(), &bytesWritten, NULL);
-        CloseHandle(hFile);
-        HMODULE hMod = LoadLibraryA(fullPath.c_str());
-        if (!hMod) {
-            DeleteFileA(fullPath.c_str());
-            MessageBoxA(g_mainWnd, "Failed to load the downloaded DLL.", "Load Error", MB_OK | MB_ICONERROR);
-            return false;
-        }
-        auto initFn = (lume_plugin_init_fn)GetProcAddress(hMod, "lume_plugin_init");
-        if (!initFn) {
-            FreeLibrary(hMod);
-            DeleteFileA(fullPath.c_str());
-            MessageBoxA(g_mainWnd, "Invalid Lume Plugin (missing lume_plugin_init).", "Plugin Error", MB_OK | MB_ICONERROR);
-            return false;
-        }
-        initFn(L, &g_hostAPI);
-        DynamicPlugin dp;
-        dp.url = fetchUrl;
-        dp.localPath = fullPath;
-        dp.originHost = Net::URL::parse(originUrl).host;
-        dp.isUnsafe = isUnsafe;
-        dp.hModule = hMod;
-        g_dynPlugins.push_back(dp);
-        return true;
     }
     void unloadAll() {
         for (auto& p : g_plugins) {
@@ -3211,10 +3454,12 @@ namespace Plugins {
 }
 namespace ImageCache {
     LumeMap<LumeString, LumeSharedPtr<Gdiplus::Image>> cache;
+    LumeMap<LumeString, size_t> imageBytes;
     LumeMap<LumeString, bool> loading;
     LumeVector<LumeString> history;
     LumeMutex mtx;
-    const size_t MAX_CACHE_SIZE = 50;
+    size_t totalBytes = 0;
+    const size_t MAX_CACHE_BYTES = 32 * 1024 * 1024;
     LumeSharedPtr<Gdiplus::Image> get(const LumeString& url) {
         if (url.empty()) return nullptr;
         {
@@ -3261,10 +3506,18 @@ namespace ImageCache {
                 cache[url] = img;
                 loading[url] = false;
                 if (img) {
+                    size_t bytes = (size_t)img->GetWidth() * (size_t)img->GetHeight() * 4;
+                    imageBytes[url] = bytes;
+                    totalBytes += bytes;
                     history.push_back(url);
-                    if (history.size() > MAX_CACHE_SIZE) {
+                    while (totalBytes > MAX_CACHE_BYTES && !history.empty()) {
                         LumeString oldest = history.front();
                         history.erase(history.begin());
+                        auto bIt = imageBytes.find(oldest);
+                        if (bIt != imageBytes.end()) {
+                            totalBytes -= bIt->second;
+                            imageBytes.erase(oldest);
+                        }
                         cache.erase(oldest);
                     }
                 }
@@ -3276,407 +3529,175 @@ namespace ImageCache {
     void clear() {
         LumeLockGuard<LumeMutex> lock(mtx);
         cache.clear();
+        imageBytes.clear();
         loading.clear();
         history.clear();
+        totalBytes = 0;
     }
 }
-namespace Canvas {
-    struct Buf {
-        int w = 0, h = 0;
-        HDC dc = 0;
-        HBITMAP bmp = 0, old = 0;
-        void create(HDC ref, int ww, int hh) {
-            cleanup(); w = ww; h = hh;
-            dc = CreateCompatibleDC(ref);
-            bmp = CreateCompatibleBitmap(ref, w, h);
-            old = (HBITMAP)SelectObject(dc, bmp);
-            HBRUSH b = CreateSolidBrush(0);
-            RECT r = {0,0,w,h};
-            FillRect(dc, &r, b);
-            DeleteObject(b);
-        }
-        void cleanup() {
-            if (dc) {
-                SelectObject(dc, old);
-                DeleteDC(dc); dc = 0;
-            }
-            if (bmp) {
-                DeleteObject(bmp);
-                bmp = 0;
-            }
-        }
-        ~Buf() {cleanup();}
-    };
-    LumeMap<LumeString, LumeSharedPtr<Buf>> g_bufs_arr[MAX_LUME_TABS];
-    #define g_bufs g_bufs_arr[g_tabIdx]
-    LumeSharedPtr<Buf> get(const LumeString& id, HDC ref, int w, int h) {
-        auto i = g_bufs.find(id);
-        if (i != g_bufs.end() && i->second->w == w && i->second->h == h) return i->second;
-        auto b = lume_make_shared<Buf>();
-        b->create(ref, w, h);
-        g_bufs[id] = b;
-        return b;
-    }
-}
-extern HTP::Doc g_docs[];
-#ifndef g_doc
-#define g_doc g_docs[g_tabIdx]
-#endif
 namespace GLCanvas {
-    static const wchar_t* kClassName = L"LumeGLCanvasClass";
-    static bool g_classRegistered = false;
-    static HINSTANCE g_hInst = nullptr;
     struct GLView {
         LumeString id;
-        HWND hwnd = nullptr;
-        HDC hdc = nullptr;
-        HGLRC hglrc = nullptr;
+        GLuint fbo = 0;
+        GLuint colorTex = 0;
+        GLuint depthRbo = 0;
         int x = 0, y = 0, w = 0, h = 0;
-        bool visible = false;
         bool valid = false;
-        bool touchedThisLayout = false;
-        bool fullscreen = false;
     };
-    LumeMap<LumeString, LumeSharedPtr<GLView>> g_views_arr[MAX_LUME_TABS];
-    #define g_views g_views_arr[g_tabIdx]
-    LumeString findIdByHwnd(HWND hwnd) {
-        for (auto& kv : g_views) {
-            if (kv.second && kv.second->hwnd == hwnd)
-                return kv.first;
-        }
-        return "";
-    }
-    LRESULT CALLBACK CanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-        switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            BeginPaint(hwnd, &ps);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            if (!g_mainWnd) return 0;
-            LumeString canvasId = findIdByHwnd(hwnd);
-            int localX = GET_X_LPARAM(lp);
-            int localY = GET_Y_LPARAM(lp);
-            auto e = HTP::findById(::g_doc.root, canvasId);
-            if (!canvasId.empty()) {
-                Script::fireCanvasClick(canvasId, localX, localY, 1);
-            }
-            if (!e || e->props.getBool("capture", true)) {
-                int mode = e ? e->props.getInt("capture-mode", 0) : 0;
-                captureCanvasMouse(canvasId, mode);
-            }
-            SetFocus(g_mainWnd);
-            return 0;
-        }
-        case WM_RBUTTONDOWN: {
-            if (!g_mainWnd) return 0;
-            LumeString canvasId = findIdByHwnd(hwnd);
-            if (!canvasId.empty()) {
-                Script::fireCanvasClick(canvasId, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 2);
-            }
-            SetFocus(g_mainWnd);
-            return 0;
-        }
-        case WM_MBUTTONDOWN: {
-            if (!g_mainWnd) return 0;
-            LumeString canvasId = findIdByHwnd(hwnd);
-            if (!canvasId.empty()) {
-                Script::fireCanvasClick(canvasId, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 3);
-            }
-            SetFocus(g_mainWnd);
-            return 0;
-        }
-        case WM_MOUSEMOVE: {
-            if (g_mouseCaptured && g_mainWnd) {
-                POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-                ClientToScreen(hwnd, &pt);
-                ScreenToClient(g_mainWnd, &pt);
-                SendMessage(g_mainWnd, WM_MOUSEMOVE, wp, MAKELPARAM(pt.x, pt.y));
-                return 0;
-            }
-            break;
-        }
-        case WM_SETFOCUS:
-            if (g_mainWnd) SetFocus(g_mainWnd);
-            return 0;
-        case WM_NCHITTEST:
-            return HTCLIENT;
-
-        default:
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    bool registerClass(HINSTANCE hInst) {
-        if (g_classRegistered) return true;
-        g_hInst = hInst;
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = CanvasWndProc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = kClassName;
-        wc.hbrBackground = nullptr;
-        if (!RegisterClassExW(&wc)) {
-            DWORD err = GetLastError();
-            if (err != ERROR_CLASS_ALREADY_EXISTS) return false;
-        }
-        g_classRegistered = true;
-        return true;
-    }
-    bool setupPixelFormat(HDC hdc) {
-        PIXELFORMATDESCRIPTOR pfd = {};
-        pfd.nSize = sizeof(pfd);
-        pfd.nVersion = 1;
-        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-        pfd.iPixelType = PFD_TYPE_RGBA;
-        pfd.cColorBits = 32;
-        pfd.cDepthBits = 24;
-        pfd.cStencilBits = 8;
-        int pf = ChoosePixelFormat(hdc, &pfd);
-        if (!pf) return false;
-        if (!SetPixelFormat(hdc, pf, &pfd)) return false;
-        return true;
-    }
-    LumeSharedPtr<GLView> createView(const LumeString& id, int w, int h) {
-        if (!g_mainWnd || !g_hInst) return nullptr;
-        auto v = lume_make_shared<GLView>();
-        v->id = id;
-        v->w = w;
-        v->h = h;
-        v->hwnd = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VISIBLE, 0, TOOLBAR_H, w, h, g_mainWnd, nullptr, g_hInst, nullptr);
-        if (!v->hwnd) return nullptr;
-        v->hdc = GetDC(v->hwnd);
-        if (!v->hdc || !setupPixelFormat(v->hdc)) {
-            if (v->hdc) ReleaseDC(v->hwnd, v->hdc);
-            DestroyWindow(v->hwnd);
-            return nullptr;
-        }
-        HGLRC tempRC = wglCreateContext(v->hdc);
-        wglMakeCurrent(v->hdc, tempRC);
-        if (wglCreateContextAttribsARB) {
-            int attribs43[] = {
-                WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
-                WGL_CONTEXT_MINOR_VERSION_ARB, 3,
-                WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-                0
-            };
-            v->hglrc = wglCreateContextAttribsARB(v->hdc, nullptr, attribs43);
-            if (!v->hglrc) {
-                int attribs33[] = {
-                    WGL_CONTEXT_MAJOR_VERSION_ARB, 3,
-                    WGL_CONTEXT_MINOR_VERSION_ARB, 3,
-                    WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-                    0
-                };
-                v->hglrc = wglCreateContextAttribsARB(v->hdc, nullptr, attribs33);
-            }
-        }
-        wglMakeCurrent(nullptr, nullptr);
-        wglDeleteContext(tempRC);
-        if (!v->hglrc) {
-            ReleaseDC(v->hwnd, v->hdc);
-            DestroyWindow(v->hwnd);
-            return nullptr;
-        }
-        v->valid = true;
-        v->visible = true;
-        ShowWindow(v->hwnd, SW_SHOW);
-        UpdateWindow(v->hwnd);
-        return v;
-    }
-    void destroyView(LumeSharedPtr<GLView>& v) {
-        if (!v) return;
-        if (v->hglrc) {
-            wglMakeCurrent(nullptr, nullptr);
-            wglDeleteContext(v->hglrc);
-            v->hglrc = nullptr;
-        }
-        if (v->hdc && v->hwnd) {
-            ReleaseDC(v->hwnd, v->hdc);
-            v->hdc = nullptr;
-        }
-        if (v->hwnd) {
-            DestroyWindow(v->hwnd);
-            v->hwnd = nullptr;
-        }
-        v->valid = false;
-    }
-    LumeSharedPtr<GLView> find(const LumeString& id) {
+    LumeMap<LumeString, LumeSharedPtr<GLView>> g_views;
+    inline LumeSharedPtr<GLView> find(const char* id) {
+        if (!id) return nullptr;
         auto it = g_views.find(id);
-        if (it == g_views.end()) return nullptr;
-        return it->second;
+        return it != g_views.end() ? it->second : nullptr;
     }
-    bool getContext(const LumeString& id, HDC* out_hdc, HGLRC* out_hglrc) {
-        auto v = find(id);
-        if (v && v->valid) {
-            if (out_hdc) *out_hdc = v->hdc;
-            if (out_hglrc) *out_hglrc = v->hglrc;
-            return true;
-        }
-        return false;
+    inline LumeSharedPtr<GLView> find(const LumeString& id) {
+        return find(id.c_str());
     }
-    LumeSharedPtr<GLView> ensure(const LumeString& id, int w, int h) {
-        if (!g_opt_gpu) return nullptr;
+    inline LumeSharedPtr<GLView> ensure(const char* id, int w, int h) {
+        if (!id || !PageViewportGL::makeCurrent()) return nullptr;
+        if (w <= 0) w = 400;
+        if (h <= 0) h = 300;
         auto it = g_views.find(id);
-        if (it != g_views.end()) {
+        if (it != g_views.end() && it->second && it->second->valid) {
             auto v = it->second;
-            if (v && v->valid) {
-                if (!v->fullscreen && (v->w != w || v->h != h)) {
-                    v->w = w;
-                    v->h = h;
-                    MoveWindow(v->hwnd, v->x, v->y, w, h, TRUE);
-                }
-                return v;
+            if (v->w != w || v->h != h) {
+                v->w = w; v->h = h;
+                glBindTexture(GL_TEXTURE_2D, v->colorTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glBindRenderbuffer(GL_RENDERBUFFER, v->depthRbo);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+                glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+                glBindFramebuffer(GL_FRAMEBUFFER, v->fbo);
+                glClearColor(0.04f, 0.04f, 0.06f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
             }
+            return v;
         }
-        auto v = createView(id, w, h);
-        if (!v) return nullptr;
+        auto v = lume_make_shared<GLView>();
+        v->id = id; v->w = w; v->h = h;
+        glGenFramebuffers(1, &v->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, v->fbo);
+        glGenTextures(1, &v->colorTex);
+        glBindTexture(GL_TEXTURE_2D, v->colorTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v->colorTex, 0);
+        glGenRenderbuffers(1, &v->depthRbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, v->depthRbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, v->depthRbo);
+        glClearColor(0.04f, 0.04f, 0.06f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        v->valid = true;
         g_views[id] = v;
         return v;
     }
-    void beginLayoutPass() {
-        for (auto& kv : g_views) {
-            if (kv.second) kv.second->touchedThisLayout = false;
-        }
+    inline LumeSharedPtr<GLView> ensure(const LumeString& id, int w, int h) {
+        return ensure(id.c_str(), w, h);
     }
-    void place(const LumeString& id, int x, int y, int w, int h, int scrollY, int toolbarH) {
-        auto v = ensure(id, w, h);
-        if (!v || !v->valid) return;
-        v->touchedThisLayout = true;
-        if (g_fullscreenCanvas && g_fullscreenCanvasId == id) {
-            moveToFullscreen(id);
-            return;
-        }
-        bool changed = (v->x != x || v->y != y || v->w != w || v->h != h);
-        v->x = x;
-        v->y = y;
-        v->w = w;
-        v->h = h;
-        v->visible = true;
-        RECT cr;
-        GetClientRect(g_mainWnd, &cr);
-        int contentTop = toolbarH;
-        int contentBot = cr.bottom - STATUS_H;
-        bool inView = (y + h > contentTop) && (y < contentBot);
-
-        if (inView) {
-            if (changed) {
-                MoveWindow(v->hwnd, x, y, w, h, FALSE);
-            }
-            if (!IsWindowVisible(v->hwnd)) {
-                ShowWindow(v->hwnd, SW_SHOWNA);
-            }
-        }
-        else {
-            if (IsWindowVisible(v->hwnd)) {
-                ShowWindow(v->hwnd, SW_HIDE);
-            }
-        }
-    }
-    void endLayoutPass() {
-        for (auto& kv : g_views) {
-            auto& v = kv.second;
-            if (!v || !v->valid) continue;
-            if (!v->touchedThisLayout && !g_fullscreenCanvas) {
-                v->visible = false;
-                ShowWindow(v->hwnd, SW_HIDE);
-            }
-        }
-    }
-    bool beginRender(const LumeString& id, int w, int h) {
-        if (!g_opt_gpu) return false;
-        if (g_tabControl && g_tabIdx != TabCtrl_GetCurSel(g_tabControl)) return false;
+    inline bool beginRender(const char* id, int w, int h) {
+        if (!PageViewportGL::makeCurrent()) return false;
         auto v = ensure(id, w, h);
         if (!v || !v->valid) return false;
-        return wglMakeCurrent(v->hdc, v->hglrc) == TRUE;
+        glBindFramebuffer(GL_FRAMEBUFFER, v->fbo);
+        glViewport(0, 0, v->w, v->h);
+        return true;
     }
-    void endRender(const LumeString& id) {
-        auto v = find(id);
-        if (!v || !v->valid) return;
+    inline bool beginRender(const LumeString& id, int w, int h) {
+        return beginRender(id.c_str(), w, h);
+    }
+    inline void endRender(const char*) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glFlush();
-        SwapBuffers(v->hdc);
-        wglMakeCurrent(nullptr, nullptr);
     }
-    void refresh(const LumeString& id) {
-        (void)id;
+    inline void endRender(const LumeString&) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glFlush();
     }
-    void setVisible(const LumeString& id, bool vis) {
-        auto v = find(id);
-        if (!v || !v->valid) return;
-        v->visible = vis;
-        ShowWindow(v->hwnd, vis ? SW_SHOW : SW_HIDE);
-    }
-    void moveToFullscreen(const LumeString& id) {
-        auto v = find(id);
-        if (!v || !v->valid || !g_mainWnd) return;
-        RECT cr;
-        GetClientRect(g_mainWnd, &cr);
-        v->fullscreen = true;
-        v->visible = true;
-        MoveWindow(v->hwnd, 0, 0, cr.right, cr.bottom, TRUE);
-        ShowWindow(v->hwnd, SW_SHOW);
-        BringWindowToTop(v->hwnd);
-    }
-    void restoreFromFullscreen(const LumeString& id) {
-        auto v = find(id);
-        if (!v || !v->valid) return;
-        v->fullscreen = false;
-        MoveWindow(v->hwnd, v->x, v->y, v->w, v->h, TRUE);
-        if (v->visible) ShowWindow(v->hwnd, SW_SHOW);
-    }
-    void hideAll() {
-        for (int t = 0; t < MAX_LUME_TABS; t++) {
-            for (auto& kv : g_views_arr[t]) {
-                auto& v = kv.second;
-                if (v && v->hwnd) {
-                    ShowWindow(v->hwnd, SW_HIDE);
-                }
-            }
-        }
-    }
-
-    void showAll() {
-        for (auto& kv : g_views_arr[g_tabIdx]) {
-            auto& v = kv.second;
-            if (v && v->valid && v->hwnd && v->visible) {
-                ShowWindow(v->hwnd, SW_SHOW);
-                BringWindowToTop(v->hwnd);
-            }
-        }
-    }
-    void destroyAll() {
+    inline void destroyAll() {
+        if (!PageViewportGL::makeCurrent()) return;
         for (auto& kv : g_views) {
             auto& v = kv.second;
-            destroyView(v);
+            if (v && v->valid) {
+                if (v->colorTex) glDeleteTextures(1, &v->colorTex);
+                if (v->depthRbo) glDeleteRenderbuffers(1, &v->depthRbo);
+                if (v->fbo) glDeleteFramebuffers(1, &v->fbo);
+                v->valid = false;
+            }
         }
         g_views.clear();
+        wglMakeCurrent(nullptr, nullptr);
+    }
+    inline void place(const char* id, int x, int y, int w, int h, int scrollY, int toolbarH) {
+        auto v = find(id);
+        if (v) {
+            v->x = x;
+            v->y = y;
+            v->w = w;
+            v->h = h;
+        }
+    }
+    inline void place(const LumeString& id, int x, int y, int w, int h, int scrollY, int toolbarH) {
+        place(id.c_str(), x, y, w, h, scrollY, toolbarH);
+    }
+    inline void refresh(const char*) {
+        invalidateContent();
+    }
+    inline void refresh(const LumeString&) {
+        invalidateContent();
+    }
+    inline void moveToFullscreen(const char* id) {
+        auto v = find(id);
+        if (!v || !g_mainWnd) return;
+        RECT cr;
+        GetClientRect(g_mainWnd, &cr);
+        ensure(id, cr.right, cr.bottom);
+        invalidateContent();
+    }
+    inline void moveToFullscreen(const LumeString& id) {
+        moveToFullscreen(id.c_str());
+    }
+    inline void restoreFromFullscreen(const char*) {
+        invalidateContent();
+    }
+    inline void restoreFromFullscreen(const LumeString&) {
+        invalidateContent();
+    }
+    inline bool getContext(const char*, HDC* out_hdc, HGLRC* out_hglrc) {
+        if (out_hdc) *out_hdc = PageViewportGL::getDC();
+        if (out_hglrc) *out_hglrc = wglGetCurrentContext();
+        return true;
+    }
+    inline bool getContext(const LumeString& id, HDC* out_hdc, HGLRC* out_hglrc) {
+        return getContext(id.c_str(), out_hdc, out_hglrc);
     }
 }
-void captureCanvasMouse(const LumeString& canvasId, int mode) {
-    if (g_mouseCaptured) return;
+void captureCanvasMouse(const char* canvasId, int mode) {
+    if (g_mouseCaptured || !canvasId) return;
     auto v = GLCanvas::find(canvasId);
     if (v && v->valid) {
         g_mouseCaptured = true;
         g_captureMode = mode;
         g_ignoreWarpMouse = false;
-        lstrcpynA(g_capturedCanvasId, canvasId.c_str(), 128);
+        lstrcpynA(g_capturedCanvasId, canvasId, 128);
         g_capturedCanvasW = v->w;
         g_capturedCanvasH = v->h;
         g_capturedCanvasX = v->x;
-        g_capturedCanvasY = v->y - TOOLBAR_H;
+        g_capturedCanvasY = v->y;
         SetCapture(g_mainWnd);
         if (mode == 0 || mode == 1) ShowCursor(FALSE);
         else ShowCursor(TRUE);
         RECT wr;
-        GetWindowRect(v->hwnd, &wr);
+        GetWindowRect(PageViewportGL::getHwnd(), &wr);
         ClipCursor(&wr);
     }
+}
+inline void captureCanvasMouse(const LumeString& canvasId, int mode) {
+    captureCanvasMouse(canvasId.c_str(), mode);
 }
 namespace GradientText {
     struct HSV {float h, s, v;};
@@ -3684,8 +3705,12 @@ namespace GradientText {
         float r = c.r * 0.003921569f;
         float g = c.g * 0.003921569f;
         float b = c.b * 0.003921569f;
-        float max_val = r; if (g > max_val) max_val = g; if (b > max_val) max_val = b;
-        float min_val = r; if (g < min_val) min_val = g; if (b < min_val) min_val = b;
+        float max_val = r;
+        if (g > max_val) max_val = g;
+        if (b > max_val) max_val = b;
+        float min_val = r;
+        if (g < min_val) min_val = g;
+        if (b < min_val) min_val = b;
         float d = max_val - min_val;
         float h = 0.0f;
         if (d != 0.0f) {
@@ -3694,7 +3719,7 @@ namespace GradientText {
             else h = (r - g) / d + 4.0f;
             h *= 60.0f;
         }
-        return { h, (max_val == 0.0f) ? 0.0f : (d / max_val), max_val };
+        return {h, (max_val == 0.0f) ? 0.0f : (d / max_val), max_val};
     }
     struct CacheBuffer {
         HDC dc = nullptr;
@@ -3709,7 +3734,7 @@ namespace GradientText {
                 DeleteObject(bmp);
                 DeleteDC(dc);
             }
-            w = reqW + 256; 
+            w = reqW + 256;
             h = reqH + 128;
             BITMAPINFO bmi = {};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -3730,13 +3755,17 @@ namespace GradientText {
             SelectObject(g_maskBuf.dc, g_maskBuf.oldBmp);
             DeleteObject(g_maskBuf.bmp);
             DeleteDC(g_maskBuf.dc);
-            g_maskBuf.dc = nullptr; g_maskBuf.w = 0; g_maskBuf.h = 0;
+            g_maskBuf.dc = nullptr;
+            g_maskBuf.w = 0;
+            g_maskBuf.h = 0;
         }
         if (g_outBuf.dc) {
             SelectObject(g_outBuf.dc, g_outBuf.oldBmp);
             DeleteObject(g_outBuf.bmp);
             DeleteDC(g_outBuf.dc);
-            g_outBuf.dc = nullptr; g_outBuf.w = 0; g_outBuf.h = 0;
+            g_outBuf.dc = nullptr;
+            g_outBuf.w = 0;
+            g_outBuf.h = 0;
         }
     }
     static LumeVector<HTP::Color> g_gradLine;
@@ -3863,10 +3892,18 @@ static void gluLookAt_impl(double eyeX, double eyeY, double eyeZ,
     double upX, double upY, double upZ) {
     double fx = centerX - eyeX, fy = centerY - eyeY, fz = centerZ - eyeZ;
     double flen = sqrt(fx * fx + fy * fy + fz * fz);
-    if (flen > 0) { fx /= flen; fy /= flen; fz /= flen;}
+    if (flen > 0) {
+        fx /= flen;
+        fy /= flen;
+        fz /= flen;
+    }
     double sx = fy * upZ - fz * upY, sy = fz * upX - fx * upZ, sz = fx * upY - fy * upX;
     double slen = sqrt(sx * sx + sy * sy + sz * sz);
-    if (slen > 0) { sx /= slen; sy /= slen; sz /= slen;}
+    if (slen > 0) {
+        sx /= slen;
+        sy /= slen;
+        sz /= slen;
+    }
     double ux = sy * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy * fx;
     double m[16] = {
         sx, ux, -fx, 0,
@@ -3878,15 +3915,14 @@ static void gluLookAt_impl(double eyeX, double eyeY, double eyeZ,
     glTranslated(-eyeX, -eyeY, -eyeZ);
 }
 LumeString resolveUrl(const LumeString& url, const LumeString& baseUrl);
-extern LumeString g_curUrl_arr[];
-#ifndef g_curUrl
-#define g_curUrl g_curUrl_arr[g_tabIdx]
-#endif
 namespace WasmEngine {
     static IM3Environment env = nullptr;
-    struct Instance {IM3Runtime runtime = nullptr; IM3Module module = nullptr; LumeString bytes;};
-    static LumeMap<int, Instance> instances_arr[MAX_LUME_TABS];
-    #define instances instances_arr[g_tabIdx]
+    struct Instance {
+        IM3Runtime runtime = nullptr;
+        IM3Module module = nullptr;
+        LumeString bytes;
+    };
+    static LumeMap<int, Instance> instances;
     static int nextId = 1;
     void init() {
         if (!env) env = m3_NewEnvironment();
@@ -3925,6 +3961,7 @@ namespace WasmEngine {
         }
         result = m3_LoadModule(runtime, module);
         if (result) {
+            m3_FreeModule(module);
             m3_FreeRuntime(runtime);
             instances.erase(id);
             return -1;
@@ -3942,10 +3979,6 @@ namespace WasmEngine {
         }
     }
 }
-extern HTP::Doc g_docs[];
-#ifndef g_doc
-#define g_doc g_docs[g_tabIdx]
-#endif
 struct Mat4 {
     float m[16];
 
@@ -3968,15 +4001,25 @@ struct Mat4 {
     static Mat4 lookAt(float eyeX, float eyeY, float eyeZ, float targetX, float targetY, float targetZ, float upX, float upY, float upZ) {
         float fx = targetX - eyeX, fy = targetY - eyeY, fz = targetZ - eyeZ;
         float rlf = 1.0f / sqrtf(fx * fx + fy * fy + fz * fz);
-        fx *= rlf; fy *= rlf; fz *= rlf;
+        fx *= rlf;
+        fy *= rlf;
+        fz *= rlf;
         float rx = fy * upZ - fz * upY, ry = fz * upX - fx * upZ, rz = fx * upY - fy * upX;
         float rlr = 1.0f / sqrtf(rx * rx + ry * ry + rz * rz);
-        rx *= rlr; ry *= rlr; rz *= rlr;
+        rx *= rlr;
+        ry *= rlr;
+        rz *= rlr;
         float ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
         Mat4 r = identity();
-        r.m[0] = rx;  r.m[4] = ry;  r.m[8] = rz;
-        r.m[1] = ux;  r.m[5] = uy;  r.m[9] = uz;
-        r.m[2] = -fx; r.m[6] = -fy; r.m[10] = -fz;
+        r.m[0] = rx;
+        r.m[4] = ry;
+        r.m[8] = rz;
+        r.m[1] = ux;
+        r.m[5] = uy;
+        r.m[9] = uz;
+        r.m[2] = -fx;
+        r.m[6] = -fy;
+        r.m[10] = -fz;
         r.m[12] = -(rx * eyeX + ry * eyeY + rz * eyeZ);
         r.m[13] = -(ux * eyeX + uy * eyeY + uz * eyeZ);
         r.m[14] = (fx * eyeX + fy * eyeY + fz * eyeZ);
@@ -3995,14 +4038,6 @@ struct Mat4 {
         }
         return r;
     }
-    static Mat4 rotateY(float deg) {
-        Mat4 r = identity();
-        float rad = deg * 3.1415926535f / 180.0f;
-        float c = cosf(rad), s = sinf(rad);
-        r.m[0] = c;  r.m[8] = s;
-        r.m[2] = -s; r.m[10] = c;
-        return r;
-    }
     static Mat4 rotateX(float deg) {
         Mat4 r = identity();
         float rad = deg * 3.1415926535f / 180.0f;
@@ -4011,7 +4046,374 @@ struct Mat4 {
         r.m[6] = s;  r.m[10] = c;
         return r;
     }
+    static Mat4 rotateY(float deg) {
+        Mat4 r = identity();
+        float rad = deg * 3.1415926535f / 180.0f;
+        float c = cosf(rad), s = sinf(rad);
+        r.m[0] = c;  r.m[8] = s;
+        r.m[2] = -s; r.m[10] = c;
+        return r;
+    }
+    static Mat4 rotateZ(float deg) {
+        Mat4 r = identity();
+        float rad = deg * 3.1415926535f / 180.0f;
+        float c = cosf(rad), s = sinf(rad);
+        r.m[0] = c;  r.m[4] = -s;
+        r.m[1] = s;  r.m[5] = c;
+        return r;
+    }
 };
+struct Vec3 {
+    float x = 0, y = 0, z = 0;
+    static inline Vec3 cross(const Vec3& a, const Vec3& b) {
+        return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    }
+    static inline float dot(const Vec3& a, const Vec3& b) {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+    static inline float length(const Vec3& v) {
+        return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    }
+    static inline Vec3 normalize(const Vec3& v) {
+        float l = length(v);
+        if (l <= 0.00001f) return { 0, 0, 0 };
+        float inv = 1.0f / l;
+        return { v.x * inv, v.y * inv, v.z * inv };
+    }
+};
+struct Quat {
+    float x, y, z, w;
+    static Quat fromEuler(float pitchDeg, float yawDeg, float rollDeg) {
+        float p = pitchDeg * 0.0174532925f * 0.5f;
+        float y_r = yawDeg * 0.0174532925f * 0.5f;
+        float r = rollDeg * 0.0174532925f * 0.5f;
+        float sinP = sinf(p), cosP = cosf(p);
+        float sinY = sinf(y_r), cosY = cosf(y_r);
+        float sinR = sinf(r), cosR = cosf(r);
+        return {
+            sinR * cosP * cosY - cosR * sinP * sinY,
+            cosR * sinP * cosY + sinR * cosP * sinY,
+            cosR * cosP * sinY - sinR * sinP * cosY,
+            cosR * cosP * cosY + sinR * sinP * sinY
+        };
+    }
+    Mat4 toMat4() const {
+        Mat4 m = Mat4::identity();
+        float xx = x * x, yy = y * y, zz = z * z;
+        float xy = x * y, xz = x * z, yz = y * z;
+        float wx = w * x, wy = w * y, wz = w * z;
+        m.m[0] = 1.0f - 2.0f * (yy + zz);
+        m.m[1] = 2.0f * (xy + wz);
+        m.m[2] = 2.0f * (xz - wy);
+        m.m[4] = 2.0f * (xy - wz);
+        m.m[5] = 1.0f - 2.0f * (xx + zz);
+        m.m[6] = 2.0f * (yz + wx);
+        m.m[8] = 2.0f * (xz + wy);
+        m.m[9] = 2.0f * (yz - wx);
+        m.m[10] = 1.0f - 2.0f * (xx + yy);
+        return m;
+    }
+};
+namespace UIRendererGL {
+    struct Vertex {
+        float x, y;
+        float localX, localY;
+        float halfW, halfH;
+        float radius;
+        float r, g, b, a;
+        float mode;
+    };
+    static GLuint s_prog = 0;
+    static GLuint s_vao = 0;
+    static GLuint s_vbo = 0;
+    static GLint  s_uMatLoc = -1;
+    static const char* kVS =
+        "#version 330 core\n"
+        "layout(location = 0) in vec2 aPos;\n"
+        "layout(location = 1) in vec2 aLocalPos;\n"
+        "layout(location = 2) in vec2 aHalfSize;\n"
+        "layout(location = 3) in float aRadius;\n"
+        "layout(location = 4) in vec4 aColor;\n"
+        "layout(location = 5) in float aMode;\n"
+        "uniform mat4 uOrtho;\n"
+        "out vec2 vLocalPos;\n"
+        "out vec2 vHalfSize;\n"
+        "out float vRadius;\n"
+        "out vec4 vColor;\n"
+        "out float vMode;\n"
+        "void main() {\n"
+        "    gl_Position = uOrtho * vec4(aPos, 0.0, 1.0);\n"
+        "    vLocalPos = aLocalPos;\n"
+        "    vHalfSize = aHalfSize;\n"
+        "    vRadius   = aRadius;\n"
+        "    vColor    = aColor;\n"
+        "    vMode     = aMode;\n"
+        "}\n";
+    static const char* kFS =
+        "#version 330 core\n"
+        "in vec2 vLocalPos;\n"
+        "in vec2 vHalfSize;\n"
+        "in float vRadius;\n"
+        "in vec4 vColor;\n"
+        "in float vMode;\n"
+        "out vec4 FragColor;\n"
+        "\n"
+        "float roundedBoxSDF(vec2 p, vec2 b, float r) {\n"
+        "    vec2 q = abs(p) - b + vec2(r);\n"
+        "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+        "}\n"
+        "\n"
+        "void main() {\n"
+        "    float alpha = vColor.a;\n"
+        "    if (vMode == 0.0) {\n"
+        "        if (vRadius > 0.0) {\n"
+        "            float dist = roundedBoxSDF(vLocalPos, vHalfSize, vRadius);\n"
+        "            alpha *= clamp(0.5 - dist, 0.0, 1.0);\n"
+        "        }\n"
+        "    } else if (vMode == 1.0) {\n"
+        "        float dist = abs(vLocalPos.y);\n"
+        "        alpha *= clamp(vHalfSize.y - dist + 0.5, 0.0, 1.0);\n"
+        "    } else if (vMode >= 2.0) {\n"
+        "        float blur = vMode - 1.0;\n"
+        "        float dist = roundedBoxSDF(vLocalPos, vHalfSize, vRadius);\n"
+        "        alpha *= clamp(1.0 - dist / blur, 0.0, 1.0);\n"
+        "    }\n"
+        "    if (alpha <= 0.001) discard;\n"
+        "    FragColor = vec4(vColor.rgb, alpha);\n"
+        "}\n";
+    static GLuint compile(GLenum type, const char* src) {
+        GLuint s = glCreateShader(type);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        return s;
+    }
+    inline void init() {
+        if (s_prog) return;
+        GLuint vs = compile(GL_VERTEX_SHADER, kVS);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, kFS);
+        s_prog = glCreateProgram();
+        glAttachShader(s_prog, vs);
+        glAttachShader(s_prog, fs);
+        glLinkProgram(s_prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        s_uMatLoc = glGetUniformLocation(s_prog, "uOrtho");
+        glGenVertexArrays(1, &s_vao);
+        glGenBuffers(1, &s_vbo);
+        glBindVertexArray(s_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+        GLsizei stride = sizeof(Vertex);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, (void*)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(2 * sizeof(float)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, stride, (void*)(6 * sizeof(float)));
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, (void*)(7 * sizeof(float)));
+        glEnableVertexAttribArray(5);
+        glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, stride, (void*)(11 * sizeof(float)));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+    }
+    inline void drawQuads(const LumeVector<Vertex>& verts, const Mat4& ortho) {
+        if (verts.empty()) return;
+        init();
+        glUseProgram(s_prog);
+        glUniformMatrix4fv(s_uMatLoc, 1, GL_FALSE, ortho.m);
+        glBindVertexArray(s_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+        glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(Vertex), verts.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
+    }
+    inline void addRoundedRect(LumeVector<Vertex>& q, float x, float y, float w, float h, float radius, float red, float green, float blue, float alpha = 1.0f) {
+        float maxR = (w < h ? w : h) * 0.5f;
+        if (radius > maxR) radius = maxR;
+        float hw = w * 0.5f;
+        float hh = h * 0.5f;
+        Vertex v[6] = {
+            {x,     y,     -hw, -hh, hw, hh, radius, red, green, blue, alpha, 0.0f},
+            {x + w, y,      hw, -hh, hw, hh, radius, red, green, blue, alpha, 0.0f},
+            {x + w, y + h,  hw,  hh, hw, hh, radius, red, green, blue, alpha, 0.0f},
+            {x,     y,     -hw, -hh, hw, hh, radius, red, green, blue, alpha, 0.0f},
+            {x + w, y + h,  hw,  hh, hw, hh, radius, red, green, blue, alpha, 0.0f},
+            {x,     y + h, -hw,  hh, hw, hh, radius, red, green, blue, alpha, 0.0f}
+        };
+        for (int k = 0; k < 6; k++) q.push_back(v[k]);
+    }
+    inline void addShadow(LumeVector<Vertex>& q, float x, float y, float w, float h, float radius, float blur = 14.0f, float offY = 4.0f, float a = 0.45f) {
+        float maxR = (w < h ? w : h) * 0.5f;
+        if (radius > maxR) radius = maxR;
+        float hw = w * 0.5f;
+        float hh = h * 0.5f;
+        float mode = blur + 1.0f;
+        float sx = x - blur;
+        float sy = y + offY - blur;
+        float sw = w + blur * 2.0f;
+        float sh = h + blur * 2.0f;
+        float extW = hw + blur;
+        float extH = hh + blur;
+        Vertex v[6] = {
+            {sx,      sy,      -extW, -extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode},
+            {sx + sw, sy,       extW, -extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode},
+            {sx + sw, sy + sh,  extW,  extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode},
+            {sx,      sy,      -extW, -extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode},
+            {sx + sw, sy + sh,  extW,  extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode},
+            {sx,      sy + sh, -extW,  extH, hw, hh, radius, 0.0f, 0.0f, 0.0f, a, mode}
+        };
+        for (int k = 0; k < 6; k++) q.push_back(v[k]);
+    }
+    inline void addCircle(LumeVector<Vertex>& q, float cx, float cy, float r, float red, float green, float blue, float alpha = 1.0f) {
+        addRoundedRect(q, cx - r, cy - r, r * 2.0f, r * 2.0f, r, red, green, blue, alpha);
+    }
+    inline void addPill(LumeVector<Vertex>& q, float x, float y, float w, float h, float red, float green, float blue, float alpha = 1.0f) {
+        addRoundedRect(q, x, y, w, h, h * 0.5f, red, green, blue, alpha);
+    }
+    inline void addHardShadow(LumeVector<Vertex>& q, float x, float y, float w, float h, float radius, float offX, float offY, float r, float g, float b, float a) {
+        addRoundedRect(q, x + offX, y + offY, w, h, radius, r, g, b, a);
+    }
+    inline void addGradientRect(LumeVector<Vertex>& q, float x, float y, float w, float h, float radius, HTP::Color c1, HTP::Color c2, bool vertical = false) {
+        float r1 = c1.r / 255.0f, g1 = c1.g / 255.0f, b1 = c1.b / 255.0f, a1 = c1.a / 255.0f;
+        float r2 = c2.r / 255.0f, g2 = c2.g / 255.0f, b2 = c2.b / 255.0f, a2 = c2.a / 255.0f;
+        float hw = w * 0.5f, hh = h * 0.5f;
+        float rTL = r1, gTL = g1, bTL = b1, aTL = a1;
+        float rTR = vertical ? r1 : r2, gTR = vertical ? g1 : g2, bTR = vertical ? b1 : b2, aTR = vertical ? a1 : a2;
+        float rBR = r2, gBR = g2, bBR = b2, aBR = a2;
+        float rBL = vertical ? r2 : r1, gBL = vertical ? g2 : g1, bBL = vertical ? b2 : b1, aBL = vertical ? a2 : a1;
+        Vertex v[6] = {
+            {x,     y,     -hw, -hh, hw, hh, radius, rTL, gTL, bTL, aTL, 0.0f},
+            {x + w, y,      hw, -hh, hw, hh, radius, rTR, gTR, bTR, aTR, 0.0f},
+            {x + w, y + h,  hw,  hh, hw, hh, radius, rBR, gBR, bBR, aBR, 0.0f},
+            {x,     y,     -hw, -hh, hw, hh, radius, rTL, gTL, bTL, aTL, 0.0f},
+            {x + w, y + h,  hw,  hh, hw, hh, radius, rBR, gBR, bBR, aBR, 0.0f},
+            {x,     y + h, -hw,  hh, hw, hh, radius, rBL, gBL, bBL, aBL, 0.0f}
+        };
+        for (int k = 0; k < 6; k++) q.push_back(v[k]);
+    }
+    inline void addTrapezoidQuad(LumeVector<Vertex>& q, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, HTP::Color c) {
+        float red = c.r / 255.0f, green = c.g / 255.0f, blue = c.b / 255.0f, alpha = c.a / 255.0f;
+        Vertex v[6] = {
+            {x0, y0, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f},
+            {x1, y1, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f},
+            {x2, y2, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f},
+            {x0, y0, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f},
+            {x2, y2, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f},
+            {x3, y3, 0, 0, 0, 0, 0, red, green, blue, alpha, 0.0f}
+        };
+        for (int k = 0; k < 6; k++) q.push_back(v[k]);
+    }
+    inline void addBeveledBorders(LumeVector<Vertex>& q, float x, float y, float w, float h, float bt, float bb, float bl, float br, HTP::Color ct, HTP::Color cb, HTP::Color cl, HTP::Color cr) {
+        if (bt <= 0.0f && bb <= 0.0f && bl <= 0.0f && br <= 0.0f) return;
+        if (bt > 0.0f) addTrapezoidQuad(q, x, y, x + w, y, x + w - br, y + bt, x + bl, y + bt, ct);
+        if (bb > 0.0f) addTrapezoidQuad(q, x + bl, y + h - bb, x + w - br, y + h - bb, x + w, y + h, x, y + h, cb);
+        if (bl > 0.0f) addTrapezoidQuad(q, x, y, x + bl, y + bt, x + bl, y + h - bb, x, y + h, cl);
+        if (br > 0.0f) addTrapezoidQuad(q, x + w - br, y + bt, x + w, y, x + w, y + h, x + w - br, y + h - bb, cr);
+    }
+    inline void drawLines(const LumeVector<Vertex>& points, const Mat4& ortho, float lineWidth) {
+        if (points.size() < 2) return;
+        init();
+        float hw = (lineWidth > 1.0f ? lineWidth : 1.0f) * 0.5f;
+        float ext = hw + 1.0f;
+        LumeVector<Vertex> stripQuads;
+        stripQuads.reserve((points.size() - 1) * 6);
+        for (size_t i = 0; i < points.size() - 1; ++i) {
+            float x0 = points[i].x, y0 = points[i].y;
+            float x1 = points[i + 1].x, y1 = points[i + 1].y;
+            float dx = x1 - x0, dy = y1 - y0;
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.0001f) continue;
+            float nx = (-dy / len) * ext;
+            float ny = (dx / len) * ext;
+            float r = points[i].r, g = points[i].g, b = points[i].b, a = points[i].a;
+            Vertex v0 = {x0 + nx, y0 + ny, 0.0f,  ext, 0.0f, hw, 0.0f, r, g, b, a, 1.0f};
+            Vertex v1 = {x0 - nx, y0 - ny, 0.0f, -ext, 0.0f, hw, 0.0f, r, g, b, a, 1.0f};
+            Vertex v2 = {x1 - nx, y1 - ny, 0.0f, -ext, 0.0f, hw, 0.0f, r, g, b, a, 1.0f};
+            Vertex v3 = {x1 + nx, y1 + ny, 0.0f,  ext, 0.0f, hw, 0.0f, r, g, b, a, 1.0f};
+            stripQuads.push_back(v0); stripQuads.push_back(v1); stripQuads.push_back(v2);
+            stripQuads.push_back(v0); stripQuads.push_back(v2); stripQuads.push_back(v3);
+        }
+        drawQuads(stripQuads, ortho);
+    }
+    struct TexVertex {
+        float x, y;
+        float u, v;
+    };
+    static GLuint s_texProg = 0;
+    static GLuint s_texVAO = 0;
+    static GLuint s_texVBO = 0;
+    static GLint  s_uTexMatLoc = -1;
+    inline void initTexProg() {
+        if (s_texProg) return;
+        const char* vs =
+            "#version 330 core\n"
+            "layout(location = 0) in vec2 aPos;\n"
+            "layout(location = 1) in vec2 aUV;\n"
+            "uniform mat4 uOrtho;\n"
+            "out vec2 vUV;\n"
+            "void main() {\n"
+            "    gl_Position = uOrtho * vec4(aPos, 0.0, 1.0);\n"
+            "    vUV = aUV;\n"
+            "}\n";
+        const char* fs =
+            "#version 330 core\n"
+            "in vec2 vUV;\n"
+            "out vec4 FragColor;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() {\n"
+            "    FragColor = texture(uTex, vUV);\n"
+            "}\n";
+        GLuint vShader = compile(GL_VERTEX_SHADER, vs);
+        GLuint fShader = compile(GL_FRAGMENT_SHADER, fs);
+        s_texProg = glCreateProgram();
+        glAttachShader(s_texProg, vShader);
+        glAttachShader(s_texProg, fShader);
+        glLinkProgram(s_texProg);
+        glDeleteShader(vShader);
+        glDeleteShader(fShader);
+        s_uTexMatLoc = glGetUniformLocation(s_texProg, "uOrtho");
+        glGenVertexArrays(1, &s_texVAO);
+        glGenBuffers(1, &s_texVBO);
+        glBindVertexArray(s_texVAO);
+        glBindBuffer(GL_ARRAY_BUFFER, s_texVBO);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(TexVertex), (void*)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(TexVertex), (void*)(2 * sizeof(float)));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+    }
+    inline void drawTexturedQuad(GLuint texID, float x0, float y0, float x1, float y1, const Mat4& ortho, bool flipY = false) {
+        if (!texID) return;
+        initTexProg();
+        glUseProgram(s_texProg);
+        glUniformMatrix4fv(s_uTexMatLoc, 1, GL_FALSE, ortho.m);
+        glUniform1i(glGetUniformLocation(s_texProg, "uTex"), 0);
+        if (glActiveTexture) glActiveTexture(0x84C0);
+        glBindTexture(GL_TEXTURE_2D, texID);
+        float vTop = flipY ? 1.0f : 0.0f;
+        float vBot = flipY ? 0.0f : 1.0f;
+        TexVertex v[6] = {
+            {x0, y0, 0.0f, vTop},
+            {x1, y0, 1.0f, vTop},
+            {x1, y1, 1.0f, vBot},
+            {x0, y0, 0.0f, vTop},
+            {x1, y1, 1.0f, vBot},
+            {x0, y1, 0.0f, vBot}
+        };
+        glBindVertexArray(s_texVAO);
+        glBindBuffer(GL_ARRAY_BUFFER, s_texVBO);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
+    }
+}
 namespace ModernGL {
     struct Mesh {
         GLuint vao = 0;
@@ -4020,10 +4422,8 @@ namespace ModernGL {
         int indexCount = 0;
         int vertexCount = 0;
     };
-    LumeMap<int, Mesh> g_meshes_arr[MAX_LUME_TABS];
-    LumeMap<int, GLuint> g_programs_arr[MAX_LUME_TABS];
-    #define g_meshes g_meshes_arr[g_tabIdx]
-    #define g_programs g_programs_arr[g_tabIdx]
+    LumeMap<int, Mesh> g_meshes;
+    LumeMap<int, GLuint> g_programs;
     static int g_nextMeshId = 1;
     static int g_nextProgramId = 1;
     void clear() {
@@ -4052,7 +4452,15 @@ namespace CoreText {
     struct FontAtlas {
         GLuint texID = 0;
         int size = 16;
+        bool bold = false;
+        bool italic = false;
         char name[64] = {};
+        int texW = 256;
+        int texH = 256;
+        int curX = 2;
+        int curY = 2;
+        int rowH = 0;
+        LumeVector<uint8_t> pixels;
         LumeMap<uint32_t, Glyph> glyphs;
     };
     struct ContextPipeline {
@@ -4063,14 +4471,12 @@ namespace CoreText {
         size_t vboCap = 0;
         GLint  uColorLoc = -1;
         GLint  uTexLoc = -1;
-        FontAtlas atlases[8] = {};
+        FontAtlas atlases[32] = {};
         int atlasCount = 0;
     };
     static ContextPipeline g_pipes[8] = {};
     static ContextPipeline* getPipe(HGLRC ctx) {
-        for (int i = 0; i < 8; ++i) {
-            if (g_pipes[i].ctx == ctx) return &g_pipes[i];
-        }
+        for (int i = 0; i < 8; ++i) if (g_pipes[i].ctx == ctx) return &g_pipes[i];
         for (int i = 0; i < 8; ++i) {
             if (!g_pipes[i].ctx) {
                 g_pipes[i].ctx = ctx;
@@ -4079,86 +4485,167 @@ namespace CoreText {
         }
         return &g_pipes[0];
     }
-    FontAtlas* getOrCreateAtlas(ContextPipeline* pipe, const char* fontName, int size) {
-        for (int i = 0; i < pipe->atlasCount; ++i) {
-            if (pipe->atlases[i].size == size && fast_streq(pipe->atlases[i].name, fontName)) {
-                return &pipe->atlases[i];
-            }
+    static void growAtlas(FontAtlas* a) {
+        int oldW = a->texW;
+        int oldH = a->texH;
+        int newW = oldW * 2;
+        int newH = oldH * 2;
+        if (newW > 4096 || newH > 4096) return;
+        LumeVector<uint8_t> newPixels(newW * newH, 0);
+        for (int y = 0; y < oldH; y++) {
+            memcpy(&newPixels[y * newW], &a->pixels[y * oldW], oldW);
         }
-        if (pipe->atlasCount >= 8) return &pipe->atlases[0];
-        FontAtlas& a = pipe->atlases[pipe->atlasCount++];
-        a.size = size;
-        lstrcpynA(a.name, fontName ? fontName : "Segoe UI", 64);
-        const int TEX_W = 1024, TEX_H = 1024;
+        a->pixels = static_cast<LumeVector<uint8_t>&&>(newPixels);
+        float scaleX = (float)oldW / (float)newW;
+        float scaleY = (float)oldH / (float)newH;
+        for (auto& kv : a->glyphs) {
+            kv.second.x0 *= scaleX;
+            kv.second.x1 *= scaleX;
+            kv.second.y0 *= scaleY;
+            kv.second.y1 *= scaleY;
+        }
+        a->texW = newW;
+        a->texH = newH;
+        glBindTexture(GL_TEXTURE_2D, a->texID);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x8229, newW, newH, 0, 0x1903, GL_UNSIGNED_BYTE, a->pixels.data());
+    }
+    static void bakeGlyph(FontAtlas* a, uint32_t code) {
+        if (code < 32 || a->glyphs.find(code) != a->glyphs.end()) return;
         HDC hdc = CreateCompatibleDC(nullptr);
+        HFONT hFont = CreateFontA(-a->size, 0, 0, 0, a->bold ? FW_BOLD : FW_NORMAL, a->italic ? TRUE : FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, a->name);
+        HFONT oldFont = (HFONT)SelectObject(hdc, hFont);
+        wchar_t wbuf[2];
+        int wlen = 0;
+        if (code > 0xFFFF) {
+            wbuf[0] = (wchar_t)(0xD800 + ((code - 0x10000) >> 10));
+            wbuf[1] = (wchar_t)(0xDC00 + ((code - 0x10000) & 0x3FF));
+            wlen = 2;
+        }
+        else {
+            wbuf[0] = (wchar_t)code;
+            wlen = 1;
+        }
+        SIZE sz = {0, 0};
+        GetTextExtentPoint32W(hdc, wbuf, wlen, &sz);
+        if (sz.cx <= 0) sz.cx = a->size / 2;
+        if (sz.cy <= 0) sz.cy = a->size;
+        int gw = sz.cx;
+        int gh = sz.cy;
+        if (a->curX + gw + 2 >= a->texW) {
+            a->curX = 2;
+            a->curY += a->rowH + 2;
+            a->rowH = 0;
+        }
+        while (a->curY + gh + 2 >= a->texH && a->texW < 4096) {
+            growAtlas(a);
+        }
+        if (a->curY + gh + 2 >= a->texH) {
+            SelectObject(hdc, oldFont);
+            DeleteObject(hFont);
+            DeleteDC(hdc);
+            return;
+        }
+        if (gh > a->rowH) a->rowH = gh;
         BITMAPINFO bmi = {};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = TEX_W;
-        bmi.bmiHeader.biHeight = -TEX_H;
+        bmi.bmiHeader.biWidth = gw;
+        bmi.bmiHeader.biHeight = -gh;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         BYTE* bits = nullptr;
         HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
         HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, hbmp);
-        HFONT hFont = CreateFontA(
-            -size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontName
-        );
-        HFONT oldFont = (HFONT)SelectObject(hdc, hFont);
         SetBkColor(hdc, RGB(0, 0, 0));
         SetTextColor(hdc, RGB(255, 255, 255));
         SetBkMode(hdc, OPAQUE);
-        RECT rcAll = { 0, 0, TEX_W, TEX_H };
-        HBRUSH blackBr = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(hdc, &rcAll, blackBr);
-        DeleteObject(blackBr);
-        int curX = 2, curY = 2;
-        int maxHeight = size + 8;
-        auto bakeChar = [&](wchar_t wc) {
-            SIZE sz;
-            GetTextExtentPoint32W(hdc, &wc, 1, &sz);
-            if (curX + sz.cx + 2 >= TEX_W) {
-                curX = 2;
-                curY += maxHeight;
+        TextOutW(hdc, 0, 0, wbuf, wlen);
+        GdiFlush();
+        LumeVector<uint8_t> glyphAlpha(gw * gh);
+        for (int y = 0; y < gh; y++) {
+            for (int x = 0; x < gw; x++) {
+                uint8_t px = bits[(y * gw + x) * 4];
+                a->pixels[(a->curY + y) * a->texW + (a->curX + x)] = px;
+                glyphAlpha[y * gw + x] = px;
             }
-            if (curY + sz.cy >= TEX_H) return;
-            TextOutW(hdc, curX, curY, &wc, 1);
-            Glyph g;
-            g.w = sz.cx;
-            g.h = sz.cy;
-            g.advance = sz.cx;
-            g.x0 = (float)curX / (float)TEX_W;
-            g.y0 = (float)curY / (float)TEX_H;
-            g.x1 = (float)(curX + sz.cx) / (float)TEX_W;
-            g.y1 = (float)(curY + sz.cy) / (float)TEX_H;
-            a.glyphs[(uint32_t)wc] = g;
-            curX += sz.cx + 2;
-        };
-        for (wchar_t c = 32; c < 127; c++) bakeChar(c);
-        for (wchar_t c = 0x0400; c <= 0x045F; c++) bakeChar(c);
-        bakeChar(0x0401);
-        bakeChar(0x0451);
-        LumeVector<unsigned char> texData(TEX_W * TEX_H * 4);
-        for (int i = 0; i < TEX_W * TEX_H; i++) {
-            unsigned char alpha = bits[i * 4];
-            texData[i * 4 + 0] = 255;
-            texData[i * 4 + 1] = 255;
-            texData[i * 4 + 2] = 255;
-            texData[i * 4 + 3] = alpha;
         }
-        glGenTextures(1, &a.texID);
-        glBindTexture(GL_TEXTURE_2D, a.texID);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TEX_W, TEX_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, texData.data());
+        glBindTexture(GL_TEXTURE_2D, a->texID);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, a->curX, a->curY, gw, gh, 0x1903, GL_UNSIGNED_BYTE, glyphAlpha.data());
+        Glyph g;
+        g.w = gw; g.h = gh; g.advance = gw;
+        g.x0 = (float)a->curX / (float)a->texW;
+        g.y0 = (float)a->curY / (float)a->texH;
+        g.x1 = (float)(a->curX + gw) / (float)a->texW;
+        g.y1 = (float)(a->curY + gh) / (float)a->texH;
+        a->glyphs[code] = g;
+        a->curX += gw + 2;
         SelectObject(hdc, oldFont);
         SelectObject(hdc, oldBmp);
-        DeleteObject(hFont);
         DeleteObject(hbmp);
+        DeleteObject(hFont);
         DeleteDC(hdc);
+    }
+    FontAtlas* getOrCreateAtlas(ContextPipeline* pipe, const char* fontName, int size, bool bold = false, bool italic = false) {
+        for (int i = 0; i < pipe->atlasCount; ++i) {
+            if (pipe->atlases[i].size == size && pipe->atlases[i].bold == bold && pipe->atlases[i].italic == italic && fast_streq(pipe->atlases[i].name, fontName)) {
+                return &pipe->atlases[i];
+            }
+        }
+        if (pipe->atlasCount >= 32) return &pipe->atlases[0];
+        FontAtlas& a = pipe->atlases[pipe->atlasCount++];
+        a.size = size;
+        a.bold = bold;
+        a.italic = italic;
+        lstrcpynA(a.name, fontName ? fontName : "Segoe UI", 64);
+        a.texW = 256;
+        a.texH = 256;
+        a.curX = 2;
+        a.curY = 2;
+        a.rowH = 0;
+        a.pixels.resize(256 * 256);
+        memset(a.pixels.data(), 0, 256 * 256);
+        glGenTextures(1, &a.texID);
+        glBindTexture(GL_TEXTURE_2D, a.texID);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x8229, 256, 256, 0, 0x1903, GL_UNSIGNED_BYTE, a.pixels.data());
+        for (wchar_t c = 32; c < 127; c++) {
+            bakeGlyph(&a, (uint32_t)c);
+        }
         return &a;
+    }
+    int measureText(const char* utf8_text, int byteLen, int size, const char* fontName) {
+        if (!utf8_text || byteLen <= 0) return 0;
+        HGLRC ctx = wglGetCurrentContext();
+        if (!ctx) return 0;
+        ContextPipeline* pipe = getPipe(ctx);
+        FontAtlas* atlas = getOrCreateAtlas(pipe, fontName, size);
+        if (!atlas) return 0;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_text, byteLen, nullptr, 0);
+        if (wlen <= 0) return 0;
+        LumeVector<wchar_t> wstr(wlen);
+        MultiByteToWideChar(CP_UTF8, 0, utf8_text, byteLen, wstr.data(), wlen);
+        int totalW = 0;
+        for (int i = 0; i < wlen; i++) {
+            uint32_t code = (uint32_t)wstr[i];
+            if (code == '\n') break;
+            auto it = atlas->glyphs.find(code);
+            if (it == atlas->glyphs.end()) {
+                bakeGlyph(atlas, code);
+                it = atlas->glyphs.find(code);
+            }
+            totalW += (it != atlas->glyphs.end()) ? it->second.advance : (size / 2);
+        }
+        return totalW;
+    }
+    static GLuint compileShaderHelper(GLenum type, const char* src) {
+        GLuint s = glCreateShader(type);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        return s;
     }
     void initPipeline(ContextPipeline* pipe) {
         if (pipe->prog) return;
@@ -4176,19 +4663,46 @@ namespace CoreText {
             "out vec4 color;\n"
             "uniform sampler2D uFontTex;\n"
             "uniform vec4 uTextColor;\n"
+            "uniform vec4 uGradColor;\n"
+            "uniform float uGradX0;\n"
+            "uniform float uGradX1;\n"
+            "uniform int uUseGrad;\n"
+            "\n"
+            "vec3 rgb2hsv(vec3 c) {\n"
+            "    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);\n"
+            "    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));\n"
+            "    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));\n"
+            "    float d = q.x - min(q.w, q.y);\n"
+            "    float e = 1.0e-10;\n"
+            "    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);\n"
+            "}\n"
+            "\n"
+            "vec3 hsv2rgb(vec3 c) {\n"
+            "    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);\n"
+            "    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);\n"
+            "    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);\n"
+            "}\n"
+            "\n"
             "void main() {\n"
-            "    vec4 sampled = texture(uFontTex, TexCoords);\n"
-            "    if (sampled.a < 0.02) discard;\n"
-            "    color = vec4(uTextColor.rgb, uTextColor.a * sampled.a);\n"
+            "    float alpha = texture(uFontTex, TexCoords).r;\n"
+            "    if (alpha < 0.02) discard;\n"
+            "    vec4 c = uTextColor;\n"
+            "    if (uUseGrad == 1 && uGradX1 > uGradX0) {\n"
+            "        float t = clamp((gl_FragCoord.x - uGradX0) / (uGradX1 - uGradX0), 0.0, 1.0);\n"
+            "        vec3 h1 = rgb2hsv(uTextColor.rgb);\n"
+            "        vec3 h2 = rgb2hsv(uGradColor.rgb);\n"
+            "        float diff = h2.x - h1.x;\n"
+            "        if (diff > 0.5) diff -= 1.0;\n"
+            "        else if (diff < -0.5) diff += 1.0;\n"
+            "        float hue = fract(h1.x + diff * t);\n"
+            "        float sat = mix(h1.y, h2.y, t);\n"
+            "        float val = mix(h1.z, h2.z, t);\n"
+            "        c = vec4(hsv2rgb(vec3(hue, sat, val)), mix(uTextColor.a, uGradColor.a, t));\n"
+            "    }\n"
+            "    color = vec4(c.rgb, c.a * alpha);\n"
             "}\n";
-        auto compile = [](GLenum type, const char* src) -> GLuint {
-            GLuint s = glCreateShader(type);
-            glShaderSource(s, 1, &src, nullptr);
-            glCompileShader(s);
-            return s;
-        };
-        GLuint sVS = compile(GL_VERTEX_SHADER, vs);
-        GLuint sFS = compile(GL_FRAGMENT_SHADER, fs);
+        GLuint sVS = compileShaderHelper(GL_VERTEX_SHADER, vs);
+        GLuint sFS = compileShaderHelper(GL_FRAGMENT_SHADER, fs);
         pipe->prog = glCreateProgram();
         glAttachShader(pipe->prog, sVS);
         glAttachShader(pipe->prog, sFS);
@@ -4239,12 +4753,10 @@ namespace CoreText {
             }
             auto it = atlas->glyphs.find(code);
             if (it == atlas->glyphs.end()) {
-                it = atlas->glyphs.find((uint32_t)'?');
-                if (it == atlas->glyphs.end()) {
-                    curX += (float)size * 0.5f * pxW;
-                    continue;
-                }
+                bakeGlyph(atlas, code);
+                it = atlas->glyphs.find(code);
             }
+            if (it == atlas->glyphs.end()) continue;
             Glyph& gl = it->second;
             float w = (float)gl.w * pxW;
             float h = (float)gl.h * pxH;
@@ -4252,17 +4764,13 @@ namespace CoreText {
             float x1 = curX + w;
             float yTop = curY;
             float yBot = curY - h;
-            float u0 = gl.x0;
-            float v0 = gl.y0;
-            float u1 = gl.x1;
-            float v1 = gl.y1;
             float quad[24] = {
-                x0, yTop, u0, v0,
-                x0, yBot, u0, v1,
-                x1, yBot, u1, v1,
-                x0, yTop, u0, v0,
-                x1, yBot, u1, v1,
-                x1, yTop, u1, v0
+                x0, yTop, gl.x0, gl.y0,
+                x0, yBot, gl.x0, gl.y1,
+                x1, yBot, gl.x1, gl.y1,
+                x0, yTop, gl.x0, gl.y0,
+                x1, yBot, gl.x1, gl.y1,
+                x1, yTop, gl.x1, gl.y0
             };
             for (int k = 0; k < 24; k++) verts.push_back(quad[k]);
             curX += (float)gl.advance * pxW;
@@ -4289,12 +4797,173 @@ namespace CoreText {
         glBindVertexArray(0);
         glUseProgram(0);
     }
+    void renderUI(const char* utf8_text, int boxX, int boxY, int boxW, int boxH, int size, const char* fontName, float r, float g, float b, float a, UINT alignFlags, bool useGrad = false, HTP::Color gradCol = {}, bool bold = false, bool italic = false) {
+        if (!utf8_text || !*utf8_text) return;
+        HGLRC ctx = wglGetCurrentContext();
+        if (!ctx) return;
+        ContextPipeline* pipe = getPipe(ctx);
+        initPipeline(pipe);
+        FontAtlas* atlas = getOrCreateAtlas(pipe, fontName, size, bold, italic);
+        if (!atlas) return;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, nullptr, 0);
+        if (wlen <= 1) return;
+        LumeVector<wchar_t> wstr(wlen);
+        MultiByteToWideChar(CP_UTF8, 0, utf8_text, -1, wstr.data(), wlen);
+        GLint vp[4];
+        glGetIntegerv(GL_VIEWPORT, vp);
+        float vw = (vp[2] > 0) ? (float)vp[2] : 960.0f;
+        float vh = (vp[3] > 0) ? (float)vp[3] : 540.0f;
+        float pxW = 2.0f / vw;
+        float pxH = 2.0f / vh;
+        struct LineInfo {
+            int startIdx;
+            int count;
+            int widthPx;
+        };
+        LumeVector<LineInfo> lines;
+        int curLineStart = 0;
+        int curLineWidth = 0;
+        int lastSpaceIdx = -1;
+        int widthAtLastSpace = 0;
+        for (int i = 0; i < wlen - 1; i++) {
+            wchar_t ch = wstr[i];
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                lines.push_back({ curLineStart, i - curLineStart, curLineWidth });
+                curLineStart = i + 1;
+                curLineWidth = 0;
+                lastSpaceIdx = -1;
+                continue;
+            }
+            auto it = atlas->glyphs.find((uint32_t)ch);
+            if (it == atlas->glyphs.end()) {
+                bakeGlyph(atlas, (uint32_t)ch);
+                it = atlas->glyphs.find((uint32_t)ch);
+            }
+            int adv = (it != atlas->glyphs.end()) ? it->second.advance : (size / 2);
+            if (!(alignFlags & DT_SINGLELINE) && boxW > 0 && (curLineWidth + adv > boxW)) {
+                if (lastSpaceIdx > curLineStart) {
+                    lines.push_back({ curLineStart, lastSpaceIdx - curLineStart, widthAtLastSpace });
+                    curLineStart = lastSpaceIdx + 1;
+                    curLineWidth = 0;
+                    for (int s = curLineStart; s <= i; s++) {
+                        auto sit = atlas->glyphs.find((uint32_t)wstr[s]);
+                        curLineWidth += (sit != atlas->glyphs.end()) ? sit->second.advance : (size / 2);
+                    }
+                    lastSpaceIdx = -1;
+                }
+                else if (i > curLineStart) {
+                    lines.push_back({curLineStart, i - curLineStart, curLineWidth});
+                    curLineStart = i;
+                    curLineWidth = adv;
+                    lastSpaceIdx = -1;
+                }
+                else {
+                    curLineWidth += adv;
+                }
+                continue;
+            }
+            if (ch == L' ' || ch == L'\t') {
+                lastSpaceIdx = i;
+                widthAtLastSpace = curLineWidth;
+            }
+            curLineWidth += adv;
+        }
+        if (wlen - 1 > curLineStart) {
+            lines.push_back({ curLineStart, (wlen - 1) - curLineStart, curLineWidth });
+        }
+        LumeVector<float> verts;
+        verts.reserve(wlen * 24);
+        int lineHeight = (int)(size * 1.25f);
+        int totalTextH = (int)lines.size() * lineHeight;
+        int startPixelY = boxY;
+        if (alignFlags & DT_VCENTER) {
+            startPixelY = boxY + (boxH - totalTextH) / 2;
+        }
+        int textRealMinX = 999999;
+        int textRealMaxX = -999999;
+        for (size_t l = 0; l < lines.size(); l++) {
+            const auto& line = lines[l];
+            int linePixelX = boxX;
+            if (alignFlags & DT_CENTER) {
+                linePixelX = boxX + (boxW - line.widthPx) / 2;
+            }
+            else if (alignFlags & DT_RIGHT) {
+                linePixelX = boxX + (boxW - line.widthPx);
+            }
+            if (linePixelX < textRealMinX) textRealMinX = linePixelX;
+            if (linePixelX + line.widthPx > textRealMaxX) textRealMaxX = linePixelX + line.widthPx;
+            float curX = (float)linePixelX / vw * 2.0f - 1.0f;
+            float curY = 1.0f - (float)(startPixelY + (int)l * lineHeight + size) / vh * 2.0f;
+            for (int i = line.startIdx; i < line.startIdx + line.count; i++) {
+                uint32_t code = (uint32_t)wstr[i];
+                auto it = atlas->glyphs.find(code);
+                if (it == atlas->glyphs.end()) {
+                    bakeGlyph(atlas, code);
+                    it = atlas->glyphs.find(code);
+                }
+                if (it == atlas->glyphs.end()) continue;
+                Glyph& gl = it->second;
+                float w = (float)gl.w * pxW;
+                float h = (float)gl.h * pxH;
+                float x0 = curX;
+                float x1 = curX + w;
+                float yTop = curY + h;
+                float yBot = curY;
+                float quad[24] = {
+                    x0, yTop, gl.x0, gl.y0,
+                    x0, yBot, gl.x0, gl.y1,
+                    x1, yBot, gl.x1, gl.y1,
+                    x0, yTop, gl.x0, gl.y0,
+                    x1, yBot, gl.x1, gl.y1,
+                    x1, yTop, gl.x1, gl.y0
+                };
+                for (int k = 0; k < 24; k++) verts.push_back(quad[k]);
+                curX += (float)gl.advance * pxW;
+            }
+        }
+        if (verts.empty()) return;
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(pipe->prog);
+        glUniform4f(pipe->uColorLoc, r, g, b, a);
+        glUniform1i(pipe->uTexLoc, 0);
+        GLint uGradLoc = glGetUniformLocation(pipe->prog, "uGradColor");
+        GLint uUseLoc = glGetUniformLocation(pipe->prog, "uUseGrad");
+        GLint uX0Loc = glGetUniformLocation(pipe->prog, "uGradX0");
+        GLint uX1Loc = glGetUniformLocation(pipe->prog, "uGradX1");
+        if (useGrad && uUseLoc != -1) {
+            glUniform1i(uUseLoc, 1);
+            glUniform4f(uGradLoc, gradCol.r / 255.0f, gradCol.g / 255.0f, gradCol.b / 255.0f, 1.0f);
+            glUniform1f(uX0Loc, (float)textRealMinX);
+            glUniform1f(uX1Loc, (float)textRealMaxX);
+        }
+        else if (uUseLoc != -1) {
+            glUniform1i(uUseLoc, 0);
+        }
+        if (glActiveTexture) glActiveTexture(0x84C0);
+        glBindTexture(GL_TEXTURE_2D, atlas->texID);
+        glBindVertexArray(pipe->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, pipe->vbo);
+        size_t neededBytes = verts.size() * sizeof(float);
+        if (neededBytes > pipe->vboCap) {
+            pipe->vboCap = neededBytes * 2;
+            glBufferData(GL_ARRAY_BUFFER, pipe->vboCap, nullptr, GL_DYNAMIC_DRAW);
+        }
+        glBufferSubData(GL_ARRAY_BUFFER, 0, neededBytes, verts.data());
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 4));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
+    }
     void clear() {
         for (int p = 0; p < 8; ++p) {
             ContextPipeline& pipe = g_pipes[p];
             for (int i = 0; i < pipe.atlasCount; ++i) {
                 if (pipe.atlases[i].texID) glDeleteTextures(1, &pipe.atlases[i].texID);
                 pipe.atlases[i].glyphs.clear();
+                pipe.atlases[i].pixels.clear();
             }
             if (pipe.vao) glDeleteVertexArrays(1, &pipe.vao);
             if (pipe.vbo) glDeleteBuffers(1, &pipe.vbo);
@@ -4318,88 +4987,214 @@ static int l_gl_print(lua_State* L) {
 }
 namespace ParticleFX {
     struct Particle {
-        float x, y;
-        float vx, vy;
-        float size;
-        int life;
+        float x = 0, y = 0;
+        float vx = 0, vy = 0;
+        float size = 3.0f;
+        int life = 0;
+        int maxLife = 100;
+        float angle = 0.0f;
+        float vAngle = 0.0f;
+        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+        char ch = 0;
+    };
+    struct EmitterConfig {
+        LumeString type = "fireflies";
+        int count = 50;
+        float speed = 1.0f;
+        LumeString direction = "random";
+        float gravity = 0.0f;
+        float wind = 0.0f;
+        bool fade = false;
+        bool pulse = false;
+        bool rotate = false;
+        bool trail = false;
+        LumeString shape = "circle";
+        float sizeMin = 2.0f;
+        float sizeMax = 5.0f;
+        HTP::Color baseCol = { 0, 255, 200, 255 };
     };
     struct Emitter {
         LumeString id;
+        EmitterConfig cfg;
         LumeVector<Particle> parts;
         int lastW = 0, lastH = 0;
     };
     static LumeMap<LumeString, Emitter> g_emitters;
-    inline void updateAndDraw(HDC dc, const LumeString& id, const LumeString& type, int x, int y, int w, int h, int count, HTP::Color col, float speed) {
-        if (w <= 0 || h <= 0) return;
+    inline float rndFloat(float minV = 0.0f, float maxV = 1.0f) {
+        static unsigned int s_seed = 1337;
+        s_seed = s_seed * 1664525u + 1013904223u;
+        float f = (float)(s_seed & 0xFFFF) / 65535.0f;
+        return minV + f * (maxV - minV);
+    }
+    inline void initParticle(Particle& p, const EmitterConfig& cfg, int w, int h) {
+        p.maxLife = (int)rndFloat(60.0f, 160.0f);
+        p.life = (int)rndFloat(0.0f, (float)p.maxLife);
+        p.size = rndFloat(cfg.sizeMin, cfg.sizeMax);
+        p.angle = rndFloat(0.0f, 6.283f);
+        p.vAngle = cfg.rotate ? rndFloat(-0.08f, 0.08f) : 0.0f;
+        p.r = cfg.baseCol.r / 255.0f;
+        p.g = cfg.baseCol.g / 255.0f;
+        p.b = cfg.baseCol.b / 255.0f;
+        p.a = cfg.baseCol.a / 255.0f;
+        if (cfg.type == "confetti") {
+            int pal = (int)rndFloat(0.0f, 5.0f);
+            if (pal == 0) {p.r = 0.95f; p.g = 0.25f; p.b = 0.35f;}
+            else if (pal == 1) {p.r = 0.20f; p.g = 0.75f; p.b = 0.95f;}
+            else if (pal == 2) {p.r = 0.95f; p.g = 0.85f; p.b = 0.20f;}
+            else if (pal == 3) {p.r = 0.40f; p.g = 0.90f; p.b = 0.45f;}
+            else {p.r = 0.75f; p.g = 0.40f; p.b = 0.95f;}
+        }
+        if (cfg.direction == "down") {
+            p.x = rndFloat(0.0f, (float)w);
+            p.y = rndFloat(-20.0f, 0.0f);
+            p.vx = rndFloat(-0.5f, 0.5f) + cfg.wind;
+            p.vy = rndFloat(1.5f, 3.5f);
+        }
+        else if (cfg.direction == "up") {
+            p.x = rndFloat(0.0f, (float)w);
+            p.y = rndFloat((float)h, (float)h + 20.0f);
+            p.vx = rndFloat(-0.6f, 0.6f) + cfg.wind;
+            p.vy = rndFloat(-3.0f, -1.2f);
+        }
+        else if (cfg.direction == "left") {
+            p.x = (float)w + rndFloat(0.0f, 20.0f);
+            p.y = rndFloat(0.0f, (float)h);
+            p.vx = rndFloat(-3.0f, -1.5f);
+            p.vy = rndFloat(-0.5f, 0.5f);
+        }
+        else if (cfg.direction == "right") {
+            p.x = rndFloat(-20.0f, 0.0f);
+            p.y = rndFloat(0.0f, (float)h);
+            p.vx = rndFloat(1.5f, 3.0f);
+            p.vy = rndFloat(-0.5f, 0.5f);
+        }
+        else {
+            p.x = rndFloat(0.0f, (float)w);
+            p.y = rndFloat(0.0f, (float)h);
+            p.vx = rndFloat(-1.0f, 1.0f) + cfg.wind;
+            p.vy = rndFloat(-1.0f, 1.0f);
+        }
+        if (cfg.type == "matrix") {
+            p.ch = (char)('0' + (int)rndFloat(0.0f, 10.0f));
+        }
+    }
+    inline void applyPreset(EmitterConfig& cfg) {
+        if (cfg.type == "snow") {
+            cfg.direction = "down";
+            cfg.shape = "circle";
+            cfg.fade = true;
+            cfg.sizeMin = 2.0f; cfg.sizeMax = 4.5f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 230, 240, 255, 220 };
+        }
+        else if (cfg.type == "rain") {
+            cfg.direction = "down";
+            cfg.shape = "line";
+            cfg.trail = true;
+            cfg.speed = 2.2f;
+            cfg.sizeMin = 1.0f; cfg.sizeMax = 2.0f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 120, 190, 255, 200 };
+        }
+        else if (cfg.type == "matrix") {
+            cfg.direction = "down";
+            cfg.speed = 1.3f;
+            cfg.sizeMin = 14.0f; cfg.sizeMax = 14.0f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 16, 185, 129, 255 };
+        }
+        else if (cfg.type == "embers" || cfg.type == "fire") {
+            cfg.direction = "up";
+            cfg.gravity = -0.15f;
+            cfg.fade = true;
+            cfg.shape = "circle";
+            cfg.sizeMin = 2.0f; cfg.sizeMax = 5.0f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 249, 115, 22, 240 };
+        }
+        else if (cfg.type == "bubbles") {
+            cfg.direction = "up";
+            cfg.shape = "circle";
+            cfg.pulse = true;
+            cfg.sizeMin = 3.0f; cfg.sizeMax = 8.0f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 167, 243, 208, 180 };
+        }
+        else if (cfg.type == "stars") {
+            cfg.direction = "random";
+            cfg.pulse = true;
+            cfg.speed = 0.05f;
+            cfg.sizeMin = 1.5f; cfg.sizeMax = 3.0f;
+            if (cfg.baseCol.r == 0 && cfg.baseCol.g == 255 && cfg.baseCol.b == 200) cfg.baseCol = { 255, 255, 255, 255 };
+        }
+        else if (cfg.type == "confetti") {
+            cfg.direction = "down";
+            cfg.shape = "rect";
+            cfg.rotate = true;
+            cfg.sizeMin = 4.0f; cfg.sizeMax = 8.0f;
+        }
+    }
+    inline Emitter& getEmitter(const LumeString& id, const EmitterConfig& inCfg, int w, int h) {
         auto& em = g_emitters[id];
-        if (em.parts.empty() || em.lastW != w || em.lastH != h) {
+        if (em.parts.empty() || em.lastW != w || em.lastH != h || em.parts.size() != (size_t)inCfg.count) {
             em.parts.clear();
             em.lastW = w; em.lastH = h;
-            static unsigned int rnd = 1337;
-            auto nextRnd = [&]() -> float {
-                rnd = rnd * 1664525u + 1013904223u;
-                return (float)(rnd & 0xFFFF) / 65535.0f;
-                };
-            for (int i = 0; i < count; i++) {
+            em.cfg = inCfg;
+            applyPreset(em.cfg);
+            if (inCfg.direction != "random") em.cfg.direction = inCfg.direction;
+            if (inCfg.gravity != 0.0f) em.cfg.gravity = inCfg.gravity;
+            if (inCfg.wind != 0.0f) em.cfg.wind = inCfg.wind;
+            if (inCfg.fade) em.cfg.fade = inCfg.fade;
+            if (inCfg.rotate) em.cfg.rotate = inCfg.rotate;
+            if (inCfg.trail) em.cfg.trail = inCfg.trail;
+            if (inCfg.shape != "circle") em.cfg.shape = inCfg.shape;
+            for (int i = 0; i < em.cfg.count; i++) {
                 Particle p;
-                p.x = nextRnd() * (float)w;
-                p.y = nextRnd() * (float)h;
-                if (type == "snow") {
-                    p.vx = (nextRnd() - 0.5f) * 0.8f;
-                    p.vy = 1.0f + nextRnd() * 2.0f;
-                    p.size = 2.0f + nextRnd() * 3.0f;
-                }
-                else if (type == "matrix") {
-                    p.vx = 0.0f;
-                    p.vy = 3.0f + nextRnd() * 5.0f;
-                    p.size = 10.0f + nextRnd() * 4.0f;
-                }
-                else {
-                    p.vx = (nextRnd() - 0.5f) * 1.5f;
-                    p.vy = (nextRnd() - 0.5f) * 1.5f;
-                    p.size = 2.0f + nextRnd() * 4.0f;
-                }
-                p.life = (int)(nextRnd() * 100.0f);
+                initParticle(p, em.cfg, w, h);
                 em.parts.push_back(p);
             }
         }
-        HBRUSH br = CreateSolidBrush(col.cr());
-        HPEN pn = CreatePen(PS_SOLID, 1, col.cr());
-        auto ob = SelectObject(dc, br);
-        auto op = SelectObject(dc, pn);
-        HFONT oldFont = nullptr;
-        if (type == "matrix") {
-            oldFont = (HFONT)SelectObject(dc, FontCache::get(13, true, false, "Consolas"));
-            SetTextColor(dc, col.cr());
-            SetBkMode(dc, TRANSPARENT);
-        }
+        return em;
+    }
+    inline void updateEmitter(Emitter& em, int w, int h) {
+        const auto& cfg = em.cfg;
         for (size_t i = 0; i < em.parts.size(); i++) {
             auto& p = em.parts[i];
-            p.x += p.vx * speed;
-            p.y += p.vy * speed;
-            if (p.x < 0) p.x += (float)w;
-            if (p.x >= (float)w) p.x -= (float)w;
-            if (p.y < 0) p.y += (float)h;
-            if (p.y >= (float)h) p.y -= (float)h;
-            int px = x + (int)p.x;
-            int py = y + (int)p.y;
-            if (type == "matrix") {
-                char ch = '0' + ((p.life + (int)p.y) % 10);
-                TextOutU(dc, px, py, &ch, 1);
+            p.vy += cfg.gravity;
+            p.vx += cfg.wind * 0.05f;
+            p.x += p.vx * cfg.speed;
+            p.y += p.vy * cfg.speed;
+            p.angle += p.vAngle;
+            p.life++;
+            if (cfg.type == "matrix" && (p.life % 12 == 0)) {
+                p.ch = (char)('0' + (int)rndFloat(0.0f, 10.0f));
             }
-            else {
-                int s = (int)p.size;
-                Ellipse(dc, px - s, py - s, px + s, py + s);
+            bool dead = (p.life >= p.maxLife);
+            if (cfg.direction == "down" && p.y > (float)h + 20.0f) dead = true;
+            else if (cfg.direction == "up" && p.y < -20.0f) dead = true;
+            else if (p.x < -30.0f || p.x >(float)w + 30.0f) dead = true;
+            if (dead) {
+                initParticle(p, cfg, w, h);
+                p.life = 0;
             }
         }
-        if (oldFont) SelectObject(dc, oldFont);
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        DeleteObject(br);
-        DeleteObject(pn);
     }
 }
+inline size_t utf8_prev_pos(const LumeString& str, size_t pos) {
+    if (pos == 0) return 0;
+    pos--;
+    while (pos > 0 && ((uint8_t)str[pos] & 0xC0) == 0x80) {
+        pos--;
+    }
+    return pos;
+}
+inline size_t utf8_next_pos(const LumeString& str, size_t pos) {
+    if (pos >= str.length()) return str.length();
+    pos++;
+    while (pos < str.length() && ((uint8_t)str[pos] & 0xC0) == 0x80) {
+        pos++;
+    }
+    return pos;
+}
 namespace Bindings {
+    struct InputState;
+    struct SliderState;
+    extern LumeMap<LumeString, LumeString> g_texts;
     struct SliderState {
         float val = 0.0f;
         float minVal = 0.0f;
@@ -4407,10 +5202,8 @@ namespace Bindings {
         int x = 0, y = 0, w = 200, h = 24;
         bool dragging = false;
     };
-    LumeMap<LumeString, SliderState> g_sliders_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, bool> g_toggles_arr[MAX_LUME_TABS];
-    #define g_sliders g_sliders_arr[g_tabIdx]
-    #define g_toggles g_toggles_arr[g_tabIdx]
+    LumeMap<LumeString, SliderState> g_sliders;
+    LumeMap<LumeString, bool> g_toggles;
     inline float get_slider(const char* id) {
         auto it = g_sliders.find(id);
         return it != g_sliders.end() ? it->second.val : 0.0f;
@@ -4438,10 +5231,14 @@ namespace Bindings {
     };
     void deleteSelection(InputState& inp) {
         if (inp.selStart == -1 || inp.selStart == inp.cursor) return;
-        int s = lume_min(inp.cursor, inp.selStart);
-        int e = lume_max(inp.cursor, inp.selStart);
-        inp.text.erase(s, e - s);
-        inp.cursor = s;
+        size_t s = (size_t)lume_min(inp.cursor, inp.selStart);
+        size_t e = (size_t)lume_max(inp.cursor, inp.selStart);
+        while (s > 0 && ((uint8_t)inp.text[s] & 0xC0) == 0x80) s--;
+        while (e < inp.text.length() && ((uint8_t)inp.text[e] & 0xC0) == 0x80) e++;
+        if (e > s) {
+            inp.text.erase(s, e - s);
+        }
+        inp.cursor = (int)s;
         inp.selStart = -1;
     }
     int getCursorPosFromXY(HDC dc, const LumeString& text, int lx, int ly, bool multi) {
@@ -4450,27 +5247,29 @@ namespace Bindings {
         int targetLine = lume_max(0, ly / fontH);
         int currentLine = 0;
         int lineStart = 0;
-        for (int i = 0; i <= text.length(); i++) {
+        for (size_t i = 0; i <= text.length(); i++) {
             if (i == text.length() || text[i] == '\n') {
                 if (currentLine == targetLine || i == text.length()) {
-                    int bestI = lineStart;
+                    size_t bestI = lineStart;
                     int minDist = 999999;
-                    for (int j = lineStart; j <= i; j++) {
-                        SIZE sz; GetTextExtentPoint32U(dc, text.c_str() + lineStart, j - lineStart, &sz);
+                    for (size_t j = lineStart; j <= i; j = utf8_next_pos(text, j)) {
+                        SIZE sz = { 0, 0 };
+                        GetTextExtentPoint32U(dc, text.c_str() + lineStart, (int)(j - lineStart), &sz);
                         int d = lume_abs((int)sz.cx - lx);
                         if (d < minDist) {
                             minDist = d;
                             bestI = j;
                         }
                         else if (sz.cx > lx) break;
+                        if (j == i) break;
                     }
-                    return bestI;
+                    return (int)bestI;
                 }
                 currentLine++;
-                lineStart = i + 1;
+                lineStart = (int)i + 1;
             }
         }
-        return text.length();
+        return (int)text.length();
     }
     void getXYFromCursor(HDC dc, const LumeString& text, int index, bool multi, int& outX, int& outY) {
         int fontH = 16;
@@ -4490,24 +5289,16 @@ namespace Bindings {
             }
         }
     }
-    LumeMap<LumeString, InputState> g_inputs_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, LumeString> g_texts_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, int> g_offsets_y_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, float> g_shimmer_offsets_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, LumeAction> g_clicks_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, LumeAction> g_rightClicks_arr[MAX_LUME_TABS];
-    bool g_keyPressed_arr[MAX_LUME_TABS][256] = {false};
-    bool g_keyReleased_arr[MAX_LUME_TABS][256] = {false};
-    LumeString g_focusId_arr[MAX_LUME_TABS];
-    #define g_inputs g_inputs_arr[g_tabIdx]
-    #define g_texts g_texts_arr[g_tabIdx]
-    #define g_offsets_y g_offsets_y_arr[g_tabIdx]
-    #define g_shimmer_offsets g_shimmer_offsets_arr[g_tabIdx]
-    #define g_clicks g_clicks_arr[g_tabIdx]
-    #define g_rightClicks g_rightClicks_arr[g_tabIdx]
-    #define g_keyPressed g_keyPressed_arr[g_tabIdx]
-    #define g_keyReleased g_keyReleased_arr[g_tabIdx]
-    #define g_focusId g_focusId_arr[g_tabIdx]
+    LumeMap<LumeString, InputState> g_inputs;
+    LumeMap<LumeString, LumeString> g_texts;
+    LumeMap<LumeString, int> g_offsets_y;
+    LumeMap<LumeString, float> g_shimmer_offsets;
+    LumeMap<LumeString, LumeAction> g_clicks;
+    LumeMap<LumeString, LumeAction> rightClicks;
+    LumeMap<LumeString, LumeAction> g_rightClicks;
+    bool g_keyPressed[256] = {false};
+    bool g_keyReleased[256] = {false};
+    LumeString g_focusId;
     void reset() {
         g_clicks.clear();
         g_rightClicks.clear();
@@ -4524,9 +5315,17 @@ namespace Bindings {
         if (e) {
             bool found = false;
             for (auto& pair : e->props.d) {
-                if (pair.first == prop) { pair.second = val; found = true; break; }
+                if (pair.first == prop) {
+                    pair.second = val;
+                    found = true;
+                    break;
+                }
             }
-            if (!found) e->props.d.push_back({ prop, val });
+            if (!found) e->props.d.push_back({prop, val});
+            if (fast_streq(prop, "content")) {
+                g_texts[id] = val;
+            }
+
             invalidateDOM();
         }
     }
@@ -4640,7 +5439,8 @@ namespace Bindings {
         }
         POINT p; GetCursorPos(&p);
         if (g_mainWnd) ScreenToClient(g_mainWnd, &p);
-        *x = p.x; *y = p.y - TOOLBAR_H;
+        *x = p.x;
+        *y = g_fullscreenCanvas ? p.y : (p.y - TOOLBAR_H);
     }
     void get_mouse_delta(int* dx, int* dy) {
         if (!g_opt_lua_mouse || !can_receive_input()) {
@@ -4665,10 +5465,20 @@ namespace Bindings {
     }
     void get_canvas_mouse(const char* id, int* x, int* y) {
         auto v = GLCanvas::find(id);
-        if (!v || !v->valid) { *x = 0; *y = 0; return; }
+        if (!v || !v->valid) {
+            *x = 0;
+            *y = 0;
+            return;
+        }
         POINT p; GetCursorPos(&p);
-        ScreenToClient(v->hwnd, &p);
-        *x = p.x; *y = p.y;
+        ScreenToClient(PageViewportGL::getHwnd(), &p);
+        if (g_fullscreenCanvas) {
+            *x = p.x; *y = p.y;
+        }
+        else {
+            *x = p.x - v->x;
+            *y = p.y - v->y;
+        }
     }
     void release_mouse() {::releaseMouse();}
     bool is_mouse_captured() {return g_mouseCaptured;}
@@ -4699,7 +5509,7 @@ namespace Bindings {
     bool isLocalAccessAllowed() {
         return (g_curUrl.find("http://") != 0 && g_curUrl.find("https://") != 0);
     }
-    void http_request(const char* url, LumeString& out_body, int& out_code) {
+    void http_request(const char* url, LumeString& out_body, int& out_code, const char* method, const char* headers, const char* body) {
         if (!g_opt_lua_http) {
             out_body = "SECURITY_ERROR: HTTP requests are disabled by user.";
             out_code = 403; return;
@@ -4709,87 +5519,111 @@ namespace Bindings {
             out_body = "SECURITY_ERROR: Remote pages cannot access local files.";
             out_code = 403; return;
         }
-        auto r = Net::fetchUrl(reqUrl);
+        auto r = Net::fetchEx(Net::URL::parse(reqUrl), method ? method : "GET", headers ? headers : "", body ? body : "", true);
         out_body = r.body;
         out_code = r.code;
     }
-    void cv_clear(const char* id, const char* color_hex) {
-        auto i = Canvas::g_bufs.find(id);
-        if (i != Canvas::g_bufs.end() && i->second->dc) {
-            auto c = HTP::Color::fromHex(color_hex);
-            HBRUSH b = CreateSolidBrush(c.cr());
-            RECT r = { 0,0,i->second->w,i->second->h };
-            FillRect(i->second->dc, &r, b);
-            DeleteObject(b);
-        }
+    void http_request(const char* url, LumeString& out_body, int& out_code) {
+        http_request(url, out_body, out_code, "GET", "", "");
     }
-    void cv_rect(const char* id, int x, int y, int w, int h, const char* color_hex) {
-        auto i = Canvas::g_bufs.find(id);
-        if (i != Canvas::g_bufs.end() && i->second->dc) {
-            auto c = HTP::Color::fromHex(color_hex);
-            HBRUSH b = CreateSolidBrush(c.cr());
-            RECT r = { x,y,x + w,y + h };
-            FillRect(i->second->dc, &r, b);
-            DeleteObject(b);
-        }
-    }
-    void cv_circle(const char* id, int cx, int cy, int r, const char* color_hex) {
-        auto i = Canvas::g_bufs.find(id);
-        if (i != Canvas::g_bufs.end() && i->second->dc) {
-            auto c = HTP::Color::fromHex(color_hex);
-            HBRUSH b = CreateSolidBrush(c.cr());
-            HPEN p = CreatePen(PS_SOLID, 1, c.cr());
-            auto ob = SelectObject(i->second->dc, b);
-            auto op = SelectObject(i->second->dc, p);
-            Ellipse(i->second->dc, cx - r, cy - r, cx + r, cy + r);
-            SelectObject(i->second->dc, ob); SelectObject(i->second->dc, op);
-            DeleteObject(b); DeleteObject(p);
-        }
-    }
-    void cv_line(const char* id, int x1, int y1, int x2, int y2, const char* color_hex, int t) {
-        auto i = Canvas::g_bufs.find(id);
-        if (i != Canvas::g_bufs.end() && i->second->dc) {
-            auto c = HTP::Color::fromHex(color_hex);
-            HPEN p = CreatePen(PS_SOLID, t, c.cr());
-            auto op = SelectObject(i->second->dc, p);
-            MoveToEx(i->second->dc, x1, y1, 0);
-            LineTo(i->second->dc, x2, y2);
-            SelectObject(i->second->dc, op); DeleteObject(p);
-        }
-    }
-    void cv_text(const char* id, int x, int y, const char* txt, int sz, const char* color_hex) {
-        auto i = Canvas::g_bufs.find(id);
-        if (i != Canvas::g_bufs.end() && i->second->dc) {
-            auto c = HTP::Color::fromHex(color_hex);
-            HFONT f = FontCache::get(sz);
-            auto of = SelectObject(i->second->dc, f);
-            SetTextColor(i->second->dc, c.cr());
-            SetBkMode(i->second->dc, TRANSPARENT);
-            TextOutU(i->second->dc, x, y, txt, lstrlenA(txt));
-            SelectObject(i->second->dc, of);
+}
+namespace DeclarativeActions {
+    inline void execute(const LumeString& script) {
+        if (script.empty()) return;
+        size_t pos = 0;
+        while (pos < script.length()) {
+            size_t sc = script.find(';', pos);
+            LumeString cmd = (sc == LumeString::npos) ? script.substr(pos) : script.substr(pos, sc - pos);
+            pos = (sc == LumeString::npos) ? script.length() : sc + 1;
+            while (!cmd.empty() && (cmd.front() == ' ' || cmd.front() == '\t')) cmd.erase(cmd.begin());
+            while (!cmd.empty() && (cmd.back() == ' ' || cmd.back() == '\t' || cmd.back() == '\r')) cmd.pop_back();
+            if (cmd.empty()) continue;
+            size_t c1 = cmd.find(':');
+            if (c1 == LumeString::npos) continue;
+            LumeString act = cmd.substr(0, c1);
+            LumeString rest = cmd.substr(c1 + 1);
+            if (act == "set_text") {
+                size_t c2 = rest.find(':');
+                if (c2 != LumeString::npos) {
+                    LumeString id = rest.substr(0, c2);
+                    LumeString val = rest.substr(c2 + 1);
+                    Bindings::set_text(id.c_str(), val.c_str());
+                }
+            }
+            else if (act == "set_prop") {
+                size_t c2 = rest.find(':');
+                if (c2 != LumeString::npos) {
+                    LumeString id = rest.substr(0, c2);
+                    LumeString pRest = rest.substr(c2 + 1);
+                    size_t c3 = pRest.find(':');
+                    if (c3 != LumeString::npos) {
+                        LumeString prop = pRest.substr(0, c3);
+                        LumeString val = pRest.substr(c3 + 1);
+                        Bindings::set_prop(id.c_str(), prop.c_str(), val.c_str());
+                    }
+                }
+            }
+            else if (act == "toggle_prop") {
+                size_t c2 = rest.find(':');
+                if (c2 != LumeString::npos) {
+                    LumeString id = rest.substr(0, c2);
+                    LumeString pRest = rest.substr(c2 + 1);
+                    size_t c3 = pRest.find(':');
+                    if (c3 != LumeString::npos) {
+                        LumeString prop = pRest.substr(0, c3);
+                        LumeString vals = pRest.substr(c3 + 1);
+                        size_t c4 = vals.find(':');
+                        if (c4 != LumeString::npos) {
+                            LumeString v1 = vals.substr(0, c4);
+                            LumeString v2 = vals.substr(c4 + 1);
+                            const char* cur = Bindings::get_node_prop(id.c_str(), prop.c_str(), "");
+                            if (fast_streq(cur, v1.c_str())) {
+                                Bindings::set_prop(id.c_str(), prop.c_str(), v2.c_str());
+                            }
+                            else {
+                                Bindings::set_prop(id.c_str(), prop.c_str(), v1.c_str());
+                            }
+                        }
+                    }
+                }
+            }
+            else if (act == "copy") {
+                Plugins::hostClipboardSet(rest.c_str());
+            }
+            else if (act == "alert") {
+                MessageBoxU(g_mainWnd, rest.c_str(), "Lume", MB_OK | MB_ICONINFORMATION);
+            }
+            else if (act == "navigate") {
+                Bindings::navigate(rest.c_str());
+            }
         }
     }
 }
+#define LUA_PANIC_CODE 0xE0000001
 static int g_timerN = 10000;
+namespace CustomShaders {
+    void clear();
+}
 namespace Script {
     static bool safeCall(lua_State* L, int nargs, int nresults, const char* contextName = "Lua Error") {
         if (!L) return false;
-        if (lua_pcall(L, nargs, nresults, 0) != 0) {
-            const char* err = lua_tostring(L, -1);
-            consoleLog(LumeString("[") + contextName + "] " + (err ? err : "Unknown error"));
-            lua_pop(L, 1);
+        __try {
+            if (lua_pcall(L, nargs, nresults, 0) != 0) {
+                const char* err = lua_tostring(L, -1);
+                consoleLog(LumeString("[") + contextName + "] " + (err ? err : "Unknown error"));
+                lua_pop(L, 1);
+                return false;
+            }
+        }
+        __except (GetExceptionCode() == LUA_PANIC_CODE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             return false;
         }
         return true;
     }
-    LumeMap<int, int> g_timerRefs_arr[MAX_LUME_TABS];
-    LumeMap<LumeString, int> g_canvasClickRefs_arr[MAX_LUME_TABS];
-    int g_keyDownRef_arr[MAX_LUME_TABS];
-    lua_State* g_L_arr[MAX_LUME_TABS] = {nullptr};
-    #define g_timerRefs g_timerRefs_arr[g_tabIdx]
-    #define g_canvasClickRefs g_canvasClickRefs_arr[g_tabIdx]
-    #define g_keyDownRef g_keyDownRef_arr[g_tabIdx]
-    #define g_L g_L_arr[g_tabIdx]
+    LumeMap<int, int> g_timerRefs;
+    LumeMap<LumeString, int> g_canvasClickRefs;
+    int g_keyDownRef = -1;
+    lua_State* g_L = nullptr;
 static int l_set_prop(lua_State* L) {
     Bindings::set_prop(luaL_checkstring(L, 1), luaL_checkstring(L, 2), luaL_checkstring(L, 3));
     return 0;
@@ -4838,33 +5672,27 @@ static int l_set_shimmer(lua_State* L) {
     Bindings::set_shimmer(luaL_checkstring(L, 1), (float)luaL_checknumber(L, 2));
     return 0;
 }
+static void lua_click_invoker(void* ctx) {
+    int ref = (int)(intptr_t)ctx;
+    if (Script::g_L && ref != LUA_NOREF) {
+        lua_rawgeti(Script::g_L, LUA_REGISTRYINDEX, ref);
+        Script::safeCall(Script::g_L, 0, 0, "Click Event Error");
+    }
+}
 static int l_on_click(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
     luaL_checktype(L, 2, LUA_TFUNCTION);
-    LumeString sid = id;
     lua_pushvalue(L, 2);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    Bindings::on_click(id, LumeAction([sid, ref]() {
-        if (!g_L) return;
-        lua_rawgeti(g_L, LUA_REGISTRYINDEX, ref);
-        Script::safeCall(g_L, 0, 0, "Click Event Error");
-    }));
+    Bindings::on_click(id, LumeAction(lua_click_invoker, (void*)(intptr_t)ref));
     return 0;
 }
 static int l_on_right_click(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
     luaL_checktype(L, 2, LUA_TFUNCTION);
-    LumeString sid = id;
     lua_pushvalue(L, 2);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    Bindings::on_right_click(id, LumeAction([sid, ref]() {
-        if (!g_L) return;
-        lua_rawgeti(g_L, LUA_REGISTRYINDEX, ref);
-        if (lua_pcall(g_L, 0, 0, 0) != 0) {
-            OutputDebugStringA(lua_tostring(g_L, -1));
-            lua_pop(g_L, 1);
-        }
-        }));
+    Bindings::on_right_click(id, LumeAction(lua_click_invoker, (void*)(intptr_t)ref));
     return 0;
 }
 static int l_is_key_pressed(lua_State* L) {
@@ -4923,9 +5751,65 @@ static bool isLocalAccessAllowed() {
     return (g_curUrl.find("http://") != 0 && g_curUrl.find("https://") != 0);
 }
 static int l_http(lua_State* L) {
-    LumeString body; int code;
-    Bindings::http_request(luaL_checkstring(L, 1), body, code);
-    lua_pushstring(L, body.c_str()); lua_pushinteger(L, code);
+    if (!g_opt_lua_http) {
+        lua_pushnil(L);
+        lua_pushstring(L, "SECURITY_ERROR: HTTP requests are disabled");
+        return 2;
+    }
+    LumeString url;
+    LumeString method = "GET";
+    LumeString headers = "";
+    LumeString postData = "";
+    int callbackIdx = -1;
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "url");
+        if (lua_isstring(L, -1)) url = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "method");
+        if (lua_isstring(L, -1)) method = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "headers");
+        if (lua_isstring(L, -1)) headers = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "body");
+        if (lua_isstring(L, -1)) postData = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "callback");
+        if (lua_isfunction(L, -1)) callbackIdx = lua_gettop(L);
+        else lua_pop(L, 1);
+    }
+    else {
+        url = luaL_checkstring(L, 1);
+        if (lua_isfunction(L, 2)) callbackIdx = 2;
+    }
+    if (url.find("file://") == 0 && !isLocalAccessAllowed()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "SECURITY_ERROR: Cannot access local file");
+        return 2;
+    }
+    if (callbackIdx != -1) {
+        lua_pushvalue(L, callbackIdx);
+        int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        LumeThread::RunAsync([url, method, headers, postData, ref]() {
+            auto r = Net::fetchEx(Net::URL::parse(url), method, headers, postData, true);
+            LumeThread::RunAsync([r, ref]() {
+                if (Script::g_L && ref != LUA_NOREF) {
+                    lua_rawgeti(Script::g_L, LUA_REGISTRYINDEX, ref);
+                    lua_pushinteger(Script::g_L, r.code);
+                    lua_pushlstring(Script::g_L, r.body.data(), r.body.size());
+                    Script::safeCall(Script::g_L, 2, 0, "Async HTTP Callback");
+                    luaL_unref(Script::g_L, LUA_REGISTRYINDEX, ref);
+                }
+                });
+            });
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    LumeString body;
+    int code = 0;
+    Bindings::http_request(url.c_str(), body, code, method.c_str(), headers.c_str(), postData.c_str());
+    lua_pushlstring(L, body.data(), body.size());
+    lua_pushinteger(L, code);
     return 2;
 }
 static int l_navigate(lua_State* L) {
@@ -4952,32 +5836,32 @@ static int l_key_down(lua_State* L) {
     lua_pushboolean(L, Bindings::key_down((int)luaL_checkinteger(L, 1)) ? 1 : 0);
     return 1;
 }
-static int l_cv_clear(lua_State* L) {
-    Bindings::cv_clear(luaL_checkstring(L, 1), luaL_optstring(L, 2, "#000000"));
-    return 0;
-}
-static int l_cv_rect(lua_State* L) {
-    Bindings::cv_rect(luaL_checkstring(L, 1), (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4), (int)luaL_checkinteger(L, 5), luaL_optstring(L, 6, "#ffffff"));
-    return 0;
-}
-static int l_cv_circle(lua_State* L) {
-    Bindings::cv_circle(luaL_checkstring(L, 1), (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4), luaL_optstring(L, 5, "#ffffff"));
-    return 0;
-}
-static int l_cv_line(lua_State* L) {
-    Bindings::cv_line(luaL_checkstring(L, 1), (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4), (int)luaL_checkinteger(L, 5), luaL_optstring(L, 6, "#ffffff"), (int)luaL_optinteger(L, 7, 1));
-    return 0;
-}
-static int l_cv_text(lua_State* L) {
-    Bindings::cv_text(luaL_checkstring(L, 1), (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3), luaL_checkstring(L, 4), (int)luaL_optinteger(L, 5, 16), luaL_optstring(L, 6, "#ffffff"));
-    return 0;
+static int l_is_loaded_plugin(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    bool found = false;
+    for (const auto& p : Plugins::g_plugins) {
+        if (!p.enabled) continue;
+        if (fast_streq(p.name.c_str(), name)) {
+            found = true;
+            break;
+        }
+        LumeString shortName = p.name;
+        size_t dot = shortName.find_last_of('.');
+        if (dot != LumeString::npos) shortName = shortName.substr(0, dot);
+        if (fast_streq(shortName.c_str(), name)) {
+            found = true;
+            break;
+        }
+    }
+    lua_pushboolean(L, found ? 1 : 0);
+    return 1;
 }
 static int l_gl_available(lua_State* L) {
-    lua_pushboolean(L, (g_opt_gpu && GLLoader::available()) ? 1 : 0);
+    lua_pushboolean(L, GLLoader::available() ? 1 : 0);
     return 1;
 }
 static int l_gl_begin(lua_State* L) {
-    if (!g_opt_gpu) {
+    if (!GLLoader::available()) {
         lua_pushboolean(L, 0);
         return 1;
     }
@@ -4998,8 +5882,24 @@ static int l_gl_refresh(lua_State* L) {
     return 0;
 }
 static int l_gl_clear(lua_State* L) {
-    glClearColor((float)luaL_optnumber(L, 1, 0), (float)luaL_optnumber(L, 2, 0), (float)luaL_optnumber(L, 3, 0), (float)luaL_optnumber(L, 4, 1));
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    GLbitfield mask = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT;
+    if (lua_isnumber(L, 1) && lua_isnoneornil(L, 2)) {
+        mask = (GLbitfield)lua_tointeger(L, 1);
+    }
+    else if (lua_isnumber(L, 1)) {
+        float r = (float)luaL_optnumber(L, 1, 0.0);
+        float g = (float)luaL_optnumber(L, 2, 0.0);
+        float b = (float)luaL_optnumber(L, 3, 0.0);
+        float a = (float)luaL_optnumber(L, 4, 1.0);
+        ::glClearColor(r, g, b, a);
+    }
+    ::glClear(mask);
+    return 0;
+}
+static int l_gl_active_texture(lua_State* L) {
+    int unit = (int)luaL_checkinteger(L, 1);
+    GLenum texUnit = (unit < 32) ? (GLenum)(0x84C0 + unit) : (GLenum)unit;
+    if (glActiveTexture) glActiveTexture(texUnit);
     return 0;
 }
 static int l_gl_viewport(lua_State* L) {
@@ -5014,35 +5914,39 @@ static int l_gl_disable(lua_State* L) {
     glDisable((GLenum)luaL_checkinteger(L, 1));
     return 0;
 }
+static GLuint compileShaderSrc(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        glGetShaderInfoLog(s, 1024, nullptr, log);
+        consoleLog(LumeString("[Shader Error] ") + log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
 static int l_gl_create_program(lua_State* L) {
     const char* vs_src = luaL_checkstring(L, 1);
     const char* fs_src = luaL_checkstring(L, 2);
-    auto compile = [](GLenum type, const char* src) -> GLuint {
-        GLuint s = glCreateShader(type);
-        glShaderSource(s, 1, &src, nullptr);
-        glCompileShader(s);
-        GLint ok = 0;
-        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) {
-            char log[1024] = {};
-            glGetShaderInfoLog(s, 1024, nullptr, log);
-            consoleLog(LumeString("[Shader Error] ") + log);
-            glDeleteShader(s);
-            return 0;
-        }
-        return s;
-    };
-    GLuint vs = compile(GL_VERTEX_SHADER, vs_src);
-    GLuint fs = compile(GL_FRAGMENT_SHADER, fs_src);
-    if (!vs || !fs) {
+    const char* gs_src = luaL_optstring(L, 3, nullptr);
+    GLuint vs = compileShaderSrc(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compileShaderSrc(GL_FRAGMENT_SHADER, fs_src);
+    GLuint gs = gs_src ? compileShaderSrc(0x8DD9, gs_src) : 0;
+    if (!vs || !fs || (gs_src && !gs)) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
+        if (gs) glDeleteShader(gs);
         lua_pushnil(L);
         return 1;
     }
     GLuint prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    if (gs) glAttachShader(prog, gs);
     glLinkProgram(prog);
     GLint linked = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
@@ -5069,6 +5973,15 @@ static int l_gl_use_program(lua_State* L) {
     }
     else {
         glUseProgram(0);
+    }
+    return 0;
+}
+static int l_gl_delete_program(lua_State* L) {
+    int id = (int)luaL_checkinteger(L, 1);
+    auto it = ModernGL::g_programs.find(id);
+    if (it != ModernGL::g_programs.end()) {
+        if (it->second && glDeleteProgram) glDeleteProgram(it->second);
+        ModernGL::g_programs.erase(it);
     }
     return 0;
 }
@@ -5142,6 +6055,7 @@ static int l_gl_delete_mesh(lua_State* L) {
     if (it != ModernGL::g_meshes.end()) {
         if (it->second.vao) glDeleteVertexArrays(1, &it->second.vao);
         if (it->second.vbo) glDeleteBuffers(1, &it->second.vbo);
+        if (it->second.ebo) glDeleteBuffers(1, &it->second.ebo);
         ModernGL::g_meshes.erase(it);
     }
     return 0;
@@ -5203,6 +6117,14 @@ struct LumeFBO {
 };
 static LumeMap<int, LumeFBO> g_fbos;
 static int g_nextFboId = 1;
+static void clearAllFBOs() {
+    for (auto& kv : g_fbos) {
+        if (kv.second.colorTex) glDeleteTextures(1, &kv.second.colorTex);
+        if (kv.second.depthRbo) glDeleteRenderbuffers(1, &kv.second.depthRbo);
+        if (kv.second.fbo) glDeleteFramebuffers(1, &kv.second.fbo);
+    }
+    g_fbos.clear();
+}
 static int l_gl_create_fbo(lua_State* L) {
     int w = (int)luaL_checkinteger(L, 1);
     int h = (int)luaL_checkinteger(L, 2);
@@ -5376,6 +6298,28 @@ static int l_gl_uniform_mat4_array(lua_State* L) {
     }
     return 0;
 }
+namespace ScriptGL {
+    static LumeVector<GLuint> g_userTextures;
+    inline void trackTexture(GLuint texID) {
+        if (texID) g_userTextures.push_back(texID);
+    }
+    inline void untrackTexture(GLuint texID) {
+        for (size_t i = 0; i < g_userTextures.size(); ++i) {
+            if (g_userTextures[i] == texID) {
+                g_userTextures.erase(g_userTextures.begin() + i);
+                break;
+            }
+        }
+    }
+    inline void clearTextures() {
+        if (!PageViewportGL::makeCurrent()) return;
+        for (GLuint id : g_userTextures) {
+            if (id) glDeleteTextures(1, &id);
+        }
+        g_userTextures.clear();
+        wglMakeCurrent(nullptr, nullptr);
+    }
+}
 static int l_gl_load_cubemap(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
     if (luaL_len(L, 1) < 6) {
@@ -5417,6 +6361,7 @@ static int l_gl_load_cubemap(lua_State* L) {
     glTexParameteri(GL_TEXTURE_CUBE_MAP, 0x812F, 0x812F);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, 0x8130, 0x812F);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, 0x812F);
+    ScriptGL::trackTexture(texID);
     lua_pushinteger(L, texID);
     return 1;
 }
@@ -5560,6 +6505,178 @@ static int l_gl_read_ssbo(lua_State* L) {
     }
     return 1;
 }
+static void APIENTRY lume_gl_debug_callback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* userParam) {
+    (void)source; (void)type; (void)id; (void)severity; (void)length; (void)userParam;
+    consoleLog(LumeString("[GL DEBUG] ") + message);
+}
+static int l_gl_enable_debug(lua_State* L) {
+    if (glDebugMessageCallback) {
+        glEnable(0x92E0);
+        glEnable(0x8242);
+        glDebugMessageCallback(lume_gl_debug_callback, nullptr);
+        if (glDebugMessageControl) {
+            glDebugMessageControl(0x1100, 0x1100, 0x1100, 0, nullptr, GL_TRUE);
+        }
+        consoleLog("[GL DEBUG] KHR Debug Output activated successfully!");
+        lua_pushboolean(L, 1);
+    }
+    else {
+        consoleLog("[GL DEBUG] glDebugMessageCallback not supported on this driver.");
+        lua_pushboolean(L, 0);
+    }
+    return 1;
+}
+static int l_gl_update_buffer(lua_State* L) {
+    GLuint buf = (GLuint)luaL_checkinteger(L, 1);
+    GLenum target = (GLenum)luaL_optinteger(L, 2, 0x8A11);
+    luaL_checktype(L, 3, LUA_TTABLE);
+    int offsetFloats = (int)luaL_optinteger(L, 4, 0);
+    int count = (int)luaL_len(L, 3);
+    LumeVector<float> data(count);
+    for (int i = 1; i <= count; i++) {
+        lua_rawgeti(L, 3, i);
+        data[i - 1] = (float)lua_tonumber(L, -1);
+        lua_pop(L, 1);
+    }
+    glBindBuffer(target, buf);
+    glBufferSubData(target, offsetFloats * sizeof(float), count * sizeof(float), data.data());
+    glBindBuffer(target, 0);
+    return 0;
+}
+static int l_gl_bind_buffer_base(lua_State* L) {
+    GLenum target = (GLenum)luaL_checkinteger(L, 1);
+    GLuint index = (GLuint)luaL_checkinteger(L, 2);
+    GLuint buffer = (GLuint)luaL_checkinteger(L, 3);
+    if (glBindBufferBase) glBindBufferBase(target, index, buffer);
+    return 0;
+}
+static int l_gl_bind_buffer_range(lua_State* L) {
+    GLenum target = (GLenum)luaL_checkinteger(L, 1);
+    GLuint index = (GLuint)luaL_checkinteger(L, 2);
+    GLuint buffer = (GLuint)luaL_checkinteger(L, 3);
+    GLintptr offset = (GLintptr)luaL_checkinteger(L, 4);
+    GLsizeiptr size = (GLsizeiptr)luaL_checkinteger(L, 5);
+    if (glBindBufferRange) glBindBufferRange(target, index, buffer, offset, size);
+    return 0;
+}
+static int l_gl_get_uniform_block_index(lua_State* L) {
+    int progId = (int)luaL_checkinteger(L, 1);
+    const char* name = luaL_checkstring(L, 2);
+    auto it = ModernGL::g_programs.find(progId);
+    if (it != ModernGL::g_programs.end() && glGetUniformBlockIndex) {
+        GLuint idx = glGetUniformBlockIndex(it->second, name);
+        lua_pushinteger(L, idx);
+        return 1;
+    }
+    lua_pushinteger(L, 0xFFFFFFFF);
+    return 1;
+}
+static int l_gl_uniform_block_binding(lua_State* L) {
+    int progId = (int)luaL_checkinteger(L, 1);
+    GLuint blockIdx = (GLuint)luaL_checkinteger(L, 2);
+    GLuint binding = (GLuint)luaL_checkinteger(L, 3);
+    auto it = ModernGL::g_programs.find(progId);
+    if (it != ModernGL::g_programs.end() && glUniformBlockBinding) {
+        glUniformBlockBinding(it->second, blockIdx, binding);
+    }
+    return 0;
+}
+static int l_gl_blend_func_separate(lua_State* L) {
+    if (glBlendFuncSeparate) {
+        glBlendFuncSeparate(
+            (GLenum)luaL_checkinteger(L, 1),
+            (GLenum)luaL_checkinteger(L, 2),
+            (GLenum)luaL_checkinteger(L, 3),
+            (GLenum)luaL_checkinteger(L, 4)
+        );
+    }
+    return 0;
+}
+static int l_gl_blend_equation(lua_State* L) {
+    if (glBlendEquation) glBlendEquation((GLenum)luaL_checkinteger(L, 1));
+    return 0;
+}
+static int l_gl_blend_equation_separate(lua_State* L) {
+    if (glBlendEquationSeparate) {
+        glBlendEquationSeparate(
+            (GLenum)luaL_checkinteger(L, 1),
+            (GLenum)luaL_checkinteger(L, 2)
+        );
+    }
+    return 0;
+}
+static int l_gl_patch_parameteri(lua_State* L) {
+    if (glPatchParameteri) {
+        glPatchParameteri((GLenum)luaL_checkinteger(L, 1), (GLint)luaL_checkinteger(L, 2));
+    }
+    return 0;
+}
+static int l_gl_create_sampler(lua_State* L) {
+    if (!glGenSamplers) {
+        lua_pushnil(L);
+        return 1;
+    }
+    GLuint s = 0;
+    glGenSamplers(1, &s);
+    lua_pushinteger(L, s);
+    return 1;
+}
+static int l_gl_bind_sampler(lua_State* L) {
+    GLuint unit = (GLuint)luaL_checkinteger(L, 1);
+    GLuint sampler = (GLuint)luaL_checkinteger(L, 2);
+    if (glBindSampler) glBindSampler(unit, sampler);
+    return 0;
+}
+static int l_gl_sampler_parameteri(lua_State* L) {
+    GLuint sampler = (GLuint)luaL_checkinteger(L, 1);
+    GLenum pname = (GLenum)luaL_checkinteger(L, 2);
+    GLint param = (GLint)luaL_checkinteger(L, 3);
+    if (glSamplerParameteri) glSamplerParameteri(sampler, pname, param);
+    return 0;
+}
+static int l_gl_delete_sampler(lua_State* L) {
+    GLuint sampler = (GLuint)luaL_checkinteger(L, 1);
+    if (glDeleteSamplers && sampler) glDeleteSamplers(1, &sampler);
+    return 0;
+}
+static int l_gl_tex_storage_2d(lua_State* L) {
+    if (glTexStorage2D) {
+        glTexStorage2D(
+            (GLenum)luaL_checkinteger(L, 1),
+            (GLsizei)luaL_checkinteger(L, 2),
+            (GLenum)luaL_checkinteger(L, 3),
+            (GLsizei)luaL_checkinteger(L, 4),
+            (GLsizei)luaL_checkinteger(L, 5)
+        );
+    }
+    return 0;
+}
+static int l_gl_tex_storage_3d(lua_State* L) {
+    if (glTexStorage3D) {
+        glTexStorage3D(
+            (GLenum)luaL_checkinteger(L, 1),
+            (GLsizei)luaL_checkinteger(L, 2),
+            (GLenum)luaL_checkinteger(L, 3),
+            (GLsizei)luaL_checkinteger(L, 4),
+            (GLsizei)luaL_checkinteger(L, 5),
+            (GLsizei)luaL_checkinteger(L, 6)
+        );
+    }
+    return 0;
+}
+static int l_gl_tex_image_2d_multisample(lua_State* L) {
+    if (glTexImage2DMultisample) {
+        glTexImage2DMultisample(
+            (GLenum)luaL_checkinteger(L, 1),
+            (GLsizei)luaL_checkinteger(L, 2),
+            (GLenum)luaL_checkinteger(L, 3),
+            (GLsizei)luaL_checkinteger(L, 4),
+            (GLsizei)luaL_checkinteger(L, 5),
+            (GLboolean)lua_toboolean(L, 6)
+        );
+    }
+    return 0;
+}
 static int l_mat4_transform(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
     float x = (float)luaL_optnumber(L, 2, 0.0f);
@@ -5661,6 +6778,15 @@ static int l_mat4_mul(lua_State* L) {
     }
     return 1;
 }
+static int l_mat4_rotate_x(lua_State* L) {
+    Mat4 r = Mat4::rotateX((float)luaL_checknumber(L, 1));
+    lua_createtable(L, 16, 0);
+    for (int i = 0; i < 16; i++) {
+        lua_pushnumber(L, r.m[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
 static int l_mat4_rotate_y(lua_State* L) {
     Mat4 r = Mat4::rotateY((float)luaL_checknumber(L, 1));
     lua_createtable(L, 16, 0);
@@ -5669,6 +6795,33 @@ static int l_mat4_rotate_y(lua_State* L) {
         lua_rawseti(L, -2, i + 1);
     }
     return 1;
+}
+static int l_mat4_rotate_z(lua_State* L) {
+    Mat4 r = Mat4::rotateZ((float)luaL_checknumber(L, 1));
+    lua_createtable(L, 16, 0);
+    for (int i = 0; i < 16; i++) {
+        lua_pushnumber(L, r.m[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+static int l_clipboard_set(lua_State* L) {
+    const char* text = luaL_checkstring(L, 1);
+    Plugins::hostClipboardSet(text);
+    return 0;
+}
+static int l_set_cursor_visible(lua_State* L) {
+    ShowCursor(lua_toboolean(L, 1) ? TRUE : FALSE);
+    return 0;
+}
+static int l_gl_color_mask(lua_State* L) {
+    glColorMask(
+        lua_toboolean(L, 1) ? GL_TRUE : GL_FALSE,
+        lua_toboolean(L, 2) ? GL_TRUE : GL_FALSE,
+        lua_toboolean(L, 3) ? GL_TRUE : GL_FALSE,
+        lua_toboolean(L, 4) ? GL_TRUE : GL_FALSE
+    );
+    return 0;
 }
 static int l_set_timer(lua_State* L) {
     int ms = (int)luaL_checkinteger(L, 1);
@@ -5686,7 +6839,10 @@ static int l_kill_timer(lua_State* L) {
     int id = (int)luaL_checkinteger(L, 1);
     KillTimer(g_mainWnd, id);
     auto it = g_timerRefs.find(id);
-    if (it != g_timerRefs.end()) { if (g_L) luaL_unref(g_L, LUA_REGISTRYINDEX, it->second); g_timerRefs.erase(it); }
+    if (it != g_timerRefs.end()) {
+        if (g_L) luaL_unref(g_L, LUA_REGISTRYINDEX, it->second);
+        g_timerRefs.erase(it);
+    }
     return 0;
 }
 static int l_on_key_down(lua_State* L) {
@@ -5720,7 +6876,10 @@ void fireCanvasClick(const LumeString& canvasId, int x, int y, int button) {
     lua_pushinteger(g_L, x);
     lua_pushinteger(g_L, y);
     lua_pushinteger(g_L, button);
-    if (lua_pcall(g_L, 3, 0, 0) != 0) { OutputDebugStringA(lua_tostring(g_L, -1)); lua_pop(g_L, 1); }
+    if (lua_pcall(g_L, 3, 0, 0) != 0) {
+        OutputDebugStringA(lua_tostring(g_L, -1));
+        lua_pop(g_L, 1);
+    }
 }
 static int l_on_canvas_click(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
@@ -5760,6 +6919,11 @@ static int l_gl_text_coord2f(lua_State* L) {
 }
 static int l_gl_load_texture(lua_State* L) {
     const char* path = luaL_checkstring(L, 1);
+    LumeString fullUrl = resolveUrl(path, g_curUrl);
+    if (fullUrl.find("http://") != 0 && fullUrl.find("https://") != 0 && !isLocalAccessAllowed()) {
+        lua_pushnil(L);
+        return 1;
+    }
     wchar_t wpath[MAX_PATH];
     MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
     Gdiplus::Bitmap bmp(wpath);
@@ -5769,8 +6933,7 @@ static int l_gl_load_texture(lua_State* L) {
     }
     int w = bmp.GetWidth();
     int h = bmp.GetHeight();
-    LumeVector<unsigned char> pixels;
-    pixels.resize(w * h * 4);
+    LumeVector<unsigned char> pixels(w * h * 4);
     Gdiplus::Rect rect(0, 0, w, h);
     Gdiplus::BitmapData bmpData;
     bmp.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bmpData);
@@ -5787,19 +6950,23 @@ static int l_gl_load_texture(lua_State* L) {
         }
     }
     bmp.UnlockBits(&bmpData);
-    GLuint texID;
+    GLuint texID = 0;
     glGenTextures(1, &texID);
     glBindTexture(GL_TEXTURE_2D, texID);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    ScriptGL::trackTexture(texID);
+
     lua_pushinteger(L, texID);
     return 1;
 }
 namespace FastJson {
     enum Type {TYPE_NULL = 0, TYPE_BOOL, TYPE_NUMBER, TYPE_STRING, TYPE_ARRAY, TYPE_OBJECT};
     struct Node {
-        Type type; char* key; Node* next;
+        Type type;
+        char* key;
+        Node* next;
         union {
             char* str_val;
             double num_val;
@@ -5829,7 +6996,6 @@ namespace FastJson {
         }
         void* ptr = doc->head->data + doc->head->used;
         doc->head->used += size;
-        ZeroMemory(ptr, size);
         return ptr;
     }
     static void Free(Doc* doc) {
@@ -5838,29 +7004,40 @@ namespace FastJson {
             HeapFree(GetProcessHeap(), 0, doc->head);
             doc->head = next;
         }
+        doc->head = nullptr;
+        doc->root = nullptr;
     }
-    static void SkipWS(const char** p) {while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;}
+    static inline void SkipWS(const char** p) {
+        while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+    }
     static bool FastStrToD(const char** str, double* out) {
-        const char* p = *str; double sign = 1.0;
+        const char* p = *str;
+        double sign = 1.0;
         if (*p == '-') {
             sign = -1.0;
             p++;
         }
-        double val = 0.0; bool has_digits = false;
+        else if (*p == '+') {
+            p++;
+        }
+        double val = 0.0;
+        bool has_digits = false;
         while (*p >= '0' && *p <= '9') {
             val = val * 10.0 + (*p - '0');
             p++;
             has_digits = true;
         }
-        if (!has_digits) return false;
         if (*p == '.') {
-            p++; double frac = 1.0;
+            p++;
+            double frac = 1.0;
             while (*p >= '0' && *p <= '9') {
                 frac *= 0.1;
                 val += (*p - '0') * frac;
                 p++;
+                has_digits = true;
             }
         }
+        if (!has_digits) return false;
         if (*p == 'e' || *p == 'E') {
             p++;
             double exp_sign = 1.0;
@@ -5868,7 +7045,9 @@ namespace FastJson {
                 exp_sign = -1.0;
                 p++;
             }
-            else if (*p == '+') p++;
+            else if (*p == '+') {
+                p++;
+            }
             int exp = 0;
             while (*p >= '0' && *p <= '9') {
                 exp = exp * 10 + (*p - '0');
@@ -5888,34 +7067,42 @@ namespace FastJson {
         return true;
     }
     static char* ParseStr(Doc* doc, const char** p) {
+        if (**p != '"') return nullptr;
         (*p)++;
         const char* start = *p;
-        while (**p && **p != '"') {
-            if (**p == '\\') (*p)++;
-            (*p)++;
-        }
-        if (**p != '"') return nullptr;
-        size_t max_len = *p - start;
-        char* str = (char*)Alloc(doc, max_len + 1);
-        if (!str) return nullptr;
-        const char* src = start; char* dst = str;
-        while (src < *p) {
-            if (*src == '\\') {
-                src++;
-                switch (*src) {
-                case '"': *dst++ = '"'; break;
-                case '\\': *dst++ = '\\'; break;
-                case '/': *dst++ = '/'; break;
-                case 'b': *dst++ = '\b'; break;
-                case 'f': *dst++ = '\f'; break;
-                case 'n': *dst++ = '\n'; break;
-                case 'r': *dst++ = '\r'; break;
-                case 't': *dst++ = '\t'; break;
-                default: *dst++ = *src;break;
-                }
-                src++;
+        size_t len = 0;
+        const char* scan = start;
+        while (*scan && *scan != '"') {
+            if (*scan == '\\') {
+                scan++;
+                if (!*scan) return nullptr;
             }
-            else *dst++ = *src++;
+            scan++;
+            len++;
+        }
+        if (*scan != '"') return nullptr;
+        char* str = (char*)Alloc(doc, len + 1);
+        if (!str) return nullptr;
+        char* dst = str;
+        while (*p < scan) {
+            if (**p == '\\') {
+                (*p)++;
+                switch (**p) {
+                case '"':  *dst++ = '"'; break;
+                case '\\': *dst++ = '\\'; break;
+                case '/':  *dst++ = '/'; break;
+                case 'b':  *dst++ = '\b'; break;
+                case 'f':  *dst++ = '\f'; break;
+                case 'n':  *dst++ = '\n'; break;
+                case 'r':  *dst++ = '\r'; break;
+                case 't':  *dst++ = '\t'; break;
+                default:   *dst++ = **p; break;
+                }
+                (*p)++;
+            }
+            else {
+                *dst++ = *(*p)++;
+            }
         }
         *dst = '\0';
         (*p)++;
@@ -5923,9 +7110,12 @@ namespace FastJson {
     }
     static Node* ParseVal(Doc* doc, const char** p, int depth);
     static Node* ParseArr(Doc* doc, const char** p, int depth) {
-        if (depth > 512) return nullptr;
+        if (depth > 256) return nullptr;
         Node* node = (Node*)Alloc(doc, sizeof(Node));
+        if (!node) return nullptr;
         node->type = TYPE_ARRAY;
+        node->child = nullptr;
+        node->next = nullptr;
         (*p)++;
         SkipWS(p);
         if (**p == ']') {
@@ -5936,28 +7126,29 @@ namespace FastJson {
         while (**p) {
             Node* child = ParseVal(doc, p, depth + 1);
             if (!child) return nullptr;
-            if (!node->child) {
-                node->child = child;
-                current = child;
-            }
-            else {
-                current->next = child;
-                current = child;
-            }
+
+            if (!node->child) node->child = child;
+            else current->next = child;
+            current = child;
+
             SkipWS(p);
             if (**p == ']') {
                 (*p)++;
                 return node;
             }
             if (**p != ',') return nullptr;
-            (*p)++; SkipWS(p);
+            (*p)++;
+            SkipWS(p);
         }
         return nullptr;
     }
     static Node* ParseObj(Doc* doc, const char** p, int depth) {
-        if (depth > 512) return nullptr;
+        if (depth > 256) return nullptr;
         Node* node = (Node*)Alloc(doc, sizeof(Node));
+        if (!node) return nullptr;
         node->type = TYPE_OBJECT;
+        node->child = nullptr;
+        node->next = nullptr;
         (*p)++;
         SkipWS(p);
         if (**p == '}') {
@@ -5966,6 +7157,7 @@ namespace FastJson {
         }
         Node* current = nullptr;
         while (**p) {
+            SkipWS(p);
             if (**p != '"') return nullptr;
             char* key = ParseStr(doc, p);
             if (!key) return nullptr;
@@ -5976,21 +7168,16 @@ namespace FastJson {
             Node* child = ParseVal(doc, p, depth + 1);
             if (!child) return nullptr;
             child->key = key;
-            if (!node->child) {
-                node->child = child;
-                current = child;
-            }
-            else {
-                current->next = child;
-                current = child;
-            }
-            SkipWS(p); if (**p == '}') {
+            if (!node->child) node->child = child;
+            else current->next = child;
+            current = child;
+            SkipWS(p);
+            if (**p == '}') {
                 (*p)++;
                 return node;
             }
             if (**p != ',') return nullptr;
             (*p)++;
-            SkipWS(p);
         }
         return nullptr;
     }
@@ -6000,40 +7187,42 @@ namespace FastJson {
         if (!c) return nullptr;
         if (c == '"') {
             Node* n = (Node*)Alloc(doc, sizeof(Node));
+            if (!n) return nullptr;
             n->type = TYPE_STRING;
             n->str_val = ParseStr(doc, p);
             return n->str_val ? n : nullptr;
         }
         if (c == '{') return ParseObj(doc, p, depth);
         if (c == '[') return ParseArr(doc, p, depth);
-        if ((c >= '0' && c <= '9') || c == '-') {
+
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+') {
             double val;
             if (!FastStrToD(p, &val)) return nullptr;
             Node* n = (Node*)Alloc(doc, sizeof(Node));
+            if (!n) return nullptr;
             n->type = TYPE_NUMBER;
             n->num_val = val;
             return n;
         }
-        auto match = [](const char* s, const char* t, int l) {
-            for (int i = 0; i < l; i++) if (s[i] != t[i]) return false;
-            return true;
-        };
-        if (match(*p, "true", 4)) {
+        if (strncmp(*p, "true", 4) == 0) {
             Node* n = (Node*)Alloc(doc, sizeof(Node));
+            if (!n) return nullptr;
             n->type = TYPE_BOOL;
             n->bool_val = true;
             (*p) += 4;
             return n;
         }
-        if (match(*p, "false", 5)) {
+        if (strncmp(*p, "false", 5) == 0) {
             Node* n = (Node*)Alloc(doc, sizeof(Node));
+            if (!n) return nullptr;
             n->type = TYPE_BOOL;
             n->bool_val = false;
             (*p) += 5;
             return n;
         }
-        if (match(*p, "null", 4)) {
+        if (strncmp(*p, "null", 4) == 0) {
             Node* n = (Node*)Alloc(doc, sizeof(Node));
+            if (!n) return nullptr;
             n->type = TYPE_NULL;
             (*p) += 4;
             return n;
@@ -6041,7 +7230,10 @@ namespace FastJson {
         return nullptr;
     }
     static bool Parse(const char* json, Doc* out) {
-        const char* p = json; out->head = nullptr; out->root = ParseVal(out, &p, 0);
+        if (!json) return false;
+        const char* p = json;
+        out->head = nullptr;
+        out->root = ParseVal(out, &p, 0);
         if (!out->root) {
             Free(out);
             return false;
@@ -6050,12 +7242,17 @@ namespace FastJson {
     }
     static Node* GetObj(Node* obj, const char* key) {
         if (!obj || obj->type != TYPE_OBJECT) return nullptr;
-        for (Node* c = obj->child; c; c = c->next) if (c->key && fast_streq(c->key, key)) return c;
+        for (Node* c = obj->child; c; c = c->next) {
+            if (c->key && fast_streq(c->key, key)) return c;
+        }
         return nullptr;
     }
 }
 static void PushJsonToLua(lua_State* L, FastJson::Node* node) {
-    if (!node) { lua_pushnil(L); return; }
+    if (!node) {
+        lua_pushnil(L);
+        return;
+    }
     switch (node->type) {
         case FastJson::TYPE_NULL: lua_pushnil(L); break;
         case FastJson::TYPE_BOOL: lua_pushboolean(L, node->bool_val); break;
@@ -6102,9 +7299,57 @@ static LumeString fetch_resource(const LumeString& fullUrl) {
     if (path.find("file://") == 0) path = path.substr(7);
     return fastReadFile(path);
 }
+static void bb_read_vec3(FastJson::Node* obj, const char* name, float* out, float def) {
+    out[0] = out[1] = out[2] = def;
+    FastJson::Node* arr = FastJson::GetObj(obj, name);
+    if (arr && arr->type == FastJson::TYPE_ARRAY && arr->child) {
+        FastJson::Node* c = arr->child; out[0] = (float)c->num_val; c = c->next;
+        if (c) {
+            out[1] = (float)c->num_val;
+            c = c->next;
+            if (c) out[2] = (float)c->num_val;
+        }
+    }
+}
+static void bb_read_uv(FastJson::Node* obj, const char* dir, float* uv, float rw, float rh) {
+    uv[0] = 0; uv[1] = 0; uv[2] = 1; uv[3] = 1;
+    FastJson::Node* faces = FastJson::GetObj(obj, "faces");
+    if (!faces) return;
+    FastJson::Node* face = FastJson::GetObj(faces, dir);
+    if (!face) return;
+    FastJson::Node* uv_arr = FastJson::GetObj(face, "uv");
+    if (uv_arr && uv_arr->type == FastJson::TYPE_ARRAY && uv_arr->child) {
+        FastJson::Node* c = uv_arr->child;
+        uv[0] = (float)c->num_val / rw;
+        c = c->next;
+        if (c) {
+            uv[1] = (float)c->num_val / rh;
+            c = c->next;
+            if (c) {
+                uv[2] = (float)c->num_val / rw; c = c->next;
+                if (c) uv[3] = (float)c->num_val / rh;
+            }
+        }
+    }
+}
+static void bb_append_quad(LumeVector<float>& meshVerts, float* p1, float* p2, float* p3, float* p4, float* uv) {
+    float v[30] = {
+        p1[0], p1[1], p1[2], uv[0], uv[3],
+        p2[0], p2[1], p2[2], uv[2], uv[3],
+        p3[0], p3[1], p3[2], uv[2], uv[1],
+        p1[0], p1[1], p1[2], uv[0], uv[3],
+        p3[0], p3[1], p3[2], uv[2], uv[1],
+        p4[0], p4[1], p4[2], uv[0], uv[1]
+    };
+    for (int i = 0; i < 30; i++) meshVerts.push_back(v[i]);
+}
 static int l_gl_load_bbmodel(lua_State* L) {
     const char* path = luaL_checkstring(L, 1);
     LumeString fullUrl = resolveUrl(path, g_curUrl);
+    if (fullUrl.find("http://") != 0 && fullUrl.find("https://") != 0 && !isLocalAccessAllowed()) {
+        lua_pushnil(L);
+        return 1;
+    }
     LumeString fileData = fetch_resource(fullUrl);
     if (fileData.empty()) {
         lua_pushnil(L);
@@ -6123,83 +7368,37 @@ static int l_gl_load_bbmodel(lua_State* L) {
         FastJson::Node* rh = FastJson::GetObj(resNode, "height");
         if (rh && rh->type == FastJson::TYPE_NUMBER) resH = (float)rh->num_val;
     }
-    auto get_vec3 = [](FastJson::Node* obj, const char* name, float* out, float def) {
-        out[0] = out[1] = out[2] = def;
-        FastJson::Node* arr = FastJson::GetObj(obj, name);
-        if (arr && arr->type == FastJson::TYPE_ARRAY && arr->child) {
-            FastJson::Node* c = arr->child; out[0] = (float)c->num_val; c = c->next;
-            if (c) {
-                out[1] = (float)c->num_val;
-                c = c->next;
-                if (c) out[2] = (float)c->num_val;
-            }
-        }
-    };
-    auto get_uv = [](FastJson::Node* obj, const char* dir, float* uv, float rw, float rh) {
-        uv[0] = 0; uv[1] = 0; uv[2] = 1; uv[3] = 1;
-        FastJson::Node* faces = FastJson::GetObj(obj, "faces");
-        if (!faces) return;
-        FastJson::Node* face = FastJson::GetObj(faces, dir);
-        if (!face) return;
-        FastJson::Node* uv_arr = FastJson::GetObj(face, "uv");
-        if (uv_arr && uv_arr->type == FastJson::TYPE_ARRAY && uv_arr->child) {
-            FastJson::Node* c = uv_arr->child;
-            uv[0] = (float)c->num_val / rw;
-            c = c->next;
-            if (c) {
-                uv[1] = (float)c->num_val / rh;
-                c = c->next;
-                if (c) {
-                    uv[2] = (float)c->num_val / rw; c = c->next;
-                    if (c) uv[3] = (float)c->num_val / rh;
-                }
-            }
-        }
-    };
     LumeVector<float> meshVerts;
     FastJson::Node* elements = FastJson::GetObj(doc.root, "elements");
     if (elements && elements->type == FastJson::TYPE_ARRAY) {
         for (FastJson::Node* el = elements->child; el; el = el->next) {
             if (el->type != FastJson::TYPE_OBJECT) continue;
             float from[3], to[3];
-            get_vec3(el, "from", from, 0.0f);
-            get_vec3(el, "to", to, 0.0f);
+            bb_read_vec3(el, "from", from, 0.0f);
+            bb_read_vec3(el, "to", to, 0.0f);
             for (int j = 0; j < 3; j++) {
                 from[j] /= 16.0f;
                 to[j] /= 16.0f;
             }
-            auto addQuad = [&](float* p1, float* p2, float* p3, float* p4, float* uv) {
-                float v[30] = {
-                    p1[0], p1[1], p1[2], uv[0], uv[3],
-                    p2[0], p2[1], p2[2], uv[2], uv[3],
-                    p3[0], p3[1], p3[2], uv[2], uv[1],
-                    p1[0], p1[1], p1[2], uv[0], uv[3],
-                    p3[0], p3[1], p3[2], uv[2], uv[1],
-                    p4[0], p4[1], p4[2], uv[0], uv[1]
-                };
-                for (int i = 0; i < 30; i++) meshVerts.push_back(v[i]);
-            };
             float uv[4];
-            get_uv(el, "north", uv, resW, resH);
+            bb_read_uv(el, "north", uv, resW, resH);
             float n1[3] = {to[0], from[1], from[2]}, n2[3] = {from[0], from[1], from[2]}, n3[3] = {from[0], to[1], from[2]}, n4[3] = {to[0], to[1], from[2]};
-            addQuad(n1, n2, n3, n4, uv);
-            get_uv(el, "south", uv, resW, resH);
+            bb_append_quad(meshVerts, n1, n2, n3, n4, uv);
+            bb_read_uv(el, "south", uv, resW, resH);
             float s1[3] = {from[0], from[1], to[2]}, s2[3] = {to[0], from[1], to[2]}, s3[3] = {to[0], to[1], to[2]}, s4[3] = {from[0], to[1], to[2]};
-            addQuad(s1, s2, s3, s4, uv);
-            get_uv(el, "up", uv, resW, resH);
+            bb_append_quad(meshVerts, s1, s2, s3, s4, uv);
+            bb_read_uv(el, "up", uv, resW, resH);
             float u1[3] = {from[0], to[1], to[2]}, u2[3] = {to[0], to[1], to[2]}, u3[3] = {to[0], to[1], from[2]}, u4[3] = {from[0], to[1], from[2]};
-            addQuad(u1, u2, u3, u4, uv);
-            get_uv(el, "down", uv, resW, resH);
+            bb_append_quad(meshVerts, u1, u2, u3, u4, uv);
+            bb_read_uv(el, "down", uv, resW, resH);
             float d1[3] = {from[0], from[1], from[2]}, d2[3] = {to[0], from[1], from[2]}, d3[3] = {to[0], from[1], to[2]}, d4[3] = {from[0], from[1], to[2]};
-            addQuad(d1, d2, d3, d4, uv);
-            get_uv(el, "east", uv, resW, resH);
+            bb_append_quad(meshVerts, d1, d2, d3, d4, uv);
+            bb_read_uv(el, "east", uv, resW, resH);
             float e1[3] = {to[0], from[1], to[2]}, e2[3] = {to[0], from[1], from[2]}, e3[3] = {to[0], to[1], from[2]}, e4[3] = {to[0], to[1], to[2]};
-            addQuad(e1, e2, e3, e4, uv);
-            get_uv(el, "west", uv, resW, resH);
-            float w1[3] = {
-                from[0], from[1], from[2]
-            }, w2[3] = {from[0], from[1], to[2]}, w3[3] = {from[0], to[1], to[2]}, w4[3] = {from[0], to[1], from[2]};
-            addQuad(w1, w2, w3, w4, uv);
+            bb_append_quad(meshVerts, e1, e2, e3, e4, uv);
+            bb_read_uv(el, "west", uv, resW, resH);
+            float w1[3] = {from[0], from[1], from[2]}, w2[3] = {from[0], from[1], to[2]}, w3[3] = {from[0], to[1], to[2]}, w4[3] = {from[0], to[1], from[2]};
+            bb_append_quad(meshVerts, w1, w2, w3, w4, uv);
         }
     }
     FastJson::Free(&doc);
@@ -6220,37 +7419,47 @@ static int l_gl_load_bbmodel(lua_State* L) {
     lua_pushinteger(L, id);
     return 1;
 }
+static float obj_fast_atof(const char** ptr) {
+    const char* p = *ptr;
+    while (*p == ' ') p++;
+    bool neg = (*p == '-');
+    if (neg || *p == '+') p++;
+    float res = 0.0f;
+    while (*p >= '0' && *p <= '9') {
+        res = res * 10.0f + (*p - '0');
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        float frac = 1.0f;
+        while (*p >= '0' && *p <= '9') {
+            frac *= 0.1f;
+            res += (*p - '0') * frac;
+            p++;
+        }
+    }
+    *ptr = p;
+    return neg ? -res : res;
+}
+static inline void obj_push_vertex(LumeVector<float>& out, const LumeVector<float>& raw, int idx) {
+    out.push_back(raw[idx * 3 + 0]);
+    out.push_back(raw[idx * 3 + 1]);
+    out.push_back(raw[idx * 3 + 2]);
+}
 static int l_gl_load_obj(lua_State* L) {
     const char* path = luaL_checkstring(L, 1);
-    LumeString fileData = fastReadFile(path);
+    LumeString fullUrl = resolveUrl(path, g_curUrl);
+    if (fullUrl.find("http://") != 0 && fullUrl.find("https://") != 0 && !isLocalAccessAllowed()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    LumeString fileData = fastReadFile(fullUrl.c_str());
     if (fileData.empty()) {
         lua_pushnil(L);
         return 1;
     }
     LumeVector<float> raw_verts;
     LumeVector<float> final_triangles;
-    auto fast_atof = [](const char** ptr) -> float {
-        const char* p = *ptr;
-        while (*p == ' ') p++;
-        bool neg = (*p == '-');
-        if (neg || *p == '+') p++;
-        float res = 0.0f;
-        while (*p >= '0' && *p <= '9') {
-            res = res * 10.0f + (*p - '0');
-            p++;
-        }
-        if (*p == '.') {
-            p++;
-            float frac = 1.0f;
-            while (*p >= '0' && *p <= '9') {
-                frac *= 0.1f;
-                res += (*p - '0') * frac;
-                p++;
-            }
-        }
-        *ptr = p;
-        return neg ? -res : res;
-    };
     size_t pos = 0;
     while (pos < fileData.length()) {
         size_t next = fileData.find('\n', pos);
@@ -6259,9 +7468,9 @@ static int l_gl_load_obj(lua_State* L) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.length() >= 2 && line[0] == 'v' && line[1] == ' ') {
             const char* p = line.c_str() + 2;
-            float x = fast_atof(&p);
-            float y = fast_atof(&p);
-            float z = fast_atof(&p);
+            float x = obj_fast_atof(&p);
+            float y = obj_fast_atof(&p);
+            float z = obj_fast_atof(&p);
             raw_verts.push_back(x);
             raw_verts.push_back(y);
             raw_verts.push_back(z);
@@ -6282,18 +7491,13 @@ static int l_gl_load_obj(lua_State* L) {
                 while (*p && *p != ' ') p++;
             }
             if (face_verts.size() >= 3) {
-                auto pushV = [&](int idx) {
-                    final_triangles.push_back(raw_verts[idx * 3 + 0]);
-                    final_triangles.push_back(raw_verts[idx * 3 + 1]);
-                    final_triangles.push_back(raw_verts[idx * 3 + 2]);
-                };
-                pushV(face_verts[0]);
-                pushV(face_verts[1]);
-                pushV(face_verts[2]);
+                obj_push_vertex(final_triangles, raw_verts, face_verts[0]);
+                obj_push_vertex(final_triangles, raw_verts, face_verts[1]);
+                obj_push_vertex(final_triangles, raw_verts, face_verts[2]);
                 if (face_verts.size() >= 4) {
-                    pushV(face_verts[0]);
-                    pushV(face_verts[2]);
-                    pushV(face_verts[3]);
+                    obj_push_vertex(final_triangles, raw_verts, face_verts[0]);
+                    obj_push_vertex(final_triangles, raw_verts, face_verts[2]);
+                    obj_push_vertex(final_triangles, raw_verts, face_verts[3]);
                 }
             }
         }
@@ -6332,6 +7536,7 @@ static int l_load_ttf(lua_State* L) {
 }
 static int l_gl_delete_texture(lua_State* L) {
     GLuint texID = (GLuint)luaL_checkinteger(L, 1);
+    ScriptGL::untrackTexture(texID);
     glDeleteTextures(1, &texID);
     return 0;
 }
@@ -6382,6 +7587,7 @@ static int l_gl_load_texture_mipmapped(lua_State* L) {
     if (glGenerateMipmap) {
         glGenerateMipmap(GL_TEXTURE_2D);
     }
+    ScriptGL::trackTexture(texID);
     lua_pushinteger(L, texID);
     return 1;
 }
@@ -6427,6 +7633,105 @@ static int l_gl_print(lua_State* L) {
     CoreText::render(text, x, y, sz, fontName, r, g, b, a);
     return 0;
 }
+static int l_gl_clear_color(lua_State* L) {
+    float r = (float)luaL_checknumber(L, 1);
+    float g = (float)luaL_checknumber(L, 2);
+    float b = (float)luaL_checknumber(L, 3);
+    float a = (float)luaL_optnumber(L, 4, 1.0f);
+    glClearColor(r, g, b, a);
+    return 0;
+}
+static int l_gl_clear_depth(lua_State* L) {
+    double depth = (double)luaL_checknumber(L, 1);
+    glClearDepth(depth);
+    return 0;
+}
+static int l_gl_read_pixels(lua_State* L) {
+    int x = (int)luaL_checkinteger(L, 1);
+    int y = (int)luaL_checkinteger(L, 2);
+    int w = (int)luaL_checkinteger(L, 3);
+    int h = (int)luaL_checkinteger(L, 4);
+    if (w <= 0 || h <= 0) return 0;
+    LumeVector<unsigned char> px(w * h * 4);
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    lua_createtable(L, w * h * 4, 0);
+    for (int i = 0; i < w * h * 4; ++i) {
+        lua_pushinteger(L, px[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+static int l_gl_set_texture_filter(lua_State* L) {
+    GLuint tex = (GLuint)luaL_checkinteger(L, 1);
+    GLenum minF = (GLenum)luaL_checkinteger(L, 2);
+    GLenum magF = (GLenum)luaL_optinteger(L, 3, minF);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minF);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magF);
+    return 0;
+}
+static int l_gl_set_texture_wrap(lua_State* L) {
+    GLuint tex = (GLuint)luaL_checkinteger(L, 1);
+    GLenum wrapS = (GLenum)luaL_checkinteger(L, 2);
+    GLenum wrapT = (GLenum)luaL_optinteger(L, 3, wrapS);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
+    return 0;
+}
+static int l_gl_bind_default_fbo(lua_State* L) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return 0;
+}
+static int l_vec3_normalize(lua_State* L) {
+    Vec3 v = {(float)luaL_checknumber(L, 1), (float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3)};
+    v = Vec3::normalize(v);
+    lua_pushnumber(L, v.x);
+    lua_pushnumber(L, v.y);
+    lua_pushnumber(L, v.z);
+    return 3;
+}
+static int l_vec3_cross(lua_State* L) {
+    Vec3 a = {(float)luaL_checknumber(L, 1), (float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3)};
+    Vec3 b = {(float)luaL_checknumber(L, 4), (float)luaL_checknumber(L, 5), (float)luaL_checknumber(L, 6)};
+    Vec3 c = Vec3::cross(a, b);
+    lua_pushnumber(L, c.x);
+    lua_pushnumber(L, c.y);
+    lua_pushnumber(L, c.z);
+    return 3;
+}
+static int l_vec3_dot(lua_State* L) {
+    Vec3 a = {(float)luaL_checknumber(L, 1), (float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3)};
+    Vec3 b = {(float)luaL_checknumber(L, 4), (float)luaL_checknumber(L, 5), (float)luaL_checknumber(L, 6)};
+    lua_pushnumber(L, Vec3::dot(a, b));
+    return 1;
+}
+static int l_quat_from_euler(lua_State* L) {
+    float p = (float)luaL_checknumber(L, 1);
+    float y = (float)luaL_checknumber(L, 2);
+    float r = (float)luaL_checknumber(L, 3);
+    Quat q = Quat::fromEuler(p, y, r);
+    lua_pushnumber(L, q.x);
+    lua_pushnumber(L, q.y);
+    lua_pushnumber(L, q.z);
+    lua_pushnumber(L, q.w);
+    return 4;
+}
+static int l_quat_to_mat4(lua_State* L) {
+    Quat q = {
+        (float)luaL_checknumber(L, 1),
+        (float)luaL_checknumber(L, 2),
+        (float)luaL_checknumber(L, 3),
+        (float)luaL_checknumber(L, 4)
+    };
+    Mat4 m = q.toMat4();
+    lua_createtable(L, 16, 0);
+    for (int i = 0; i < 16; i++) {
+        lua_pushnumber(L, m.m[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
 static int l_download_async(lua_State* L) {
     LumeString url = luaL_checkstring(L, 1);
     LumeString fname = luaL_checkstring(L, 2);
@@ -6445,12 +7750,6 @@ static int l_download_status(lua_State* L) {
         return 4;
     }
     lua_pushinteger(L, -404);
-    return 1;
-}
-static int l_plugin_from_net(lua_State* L) {
-    LumeString url = luaL_checkstring(L, 1);
-    bool ok = Plugins::loadFromNet(url, g_curUrl, L);
-    lua_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
 static int l_load_lua(lua_State* L) {
@@ -6492,7 +7791,11 @@ static int l_wasm_load(lua_State* L) {
     }
 
     int id = WasmEngine::load(wasmBytes);
-    if (id < 0) { lua_pushnil(L); lua_pushstring(L, "Invalid WASM format"); return 2; }
+    if (id < 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "Invalid WASM format");
+        return 2;
+    }
     lua_pushinteger(L, id); return 1;
 }
 static int l_wasm_load_raw(lua_State* L) {
@@ -6586,8 +7889,98 @@ static int l_wasm_call(lua_State* L) {
     }
     return pushed;
 }
+static int l_remove_node(lua_State* L) {
+    const char* id = luaL_checkstring(L, 1);
+    if (!id || !*id) return 0;
+    if (Plugins::g_activeCustomEngine && Plugins::g_activeCustomPageContext && Plugins::g_activeCustomEngine->remove_node) {
+        if (Plugins::g_activeCustomEngine->remove_node(Plugins::g_activeCustomPageContext, id)) {
+            invalidateContent();
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    if (Plugins::g_activeProtocol && Plugins::g_activeCustomPageContext && Plugins::g_activeProtocol->remove_node) {
+        if (Plugins::g_activeProtocol->remove_node(Plugins::g_activeCustomPageContext, id)) {
+            invalidateContent();
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    if (g_doc.root) {
+        HTP::g_domIdMap.erase(id);
+        Bindings::g_texts.erase(id);
+        if (removeNodeRecursive(g_doc.root, id)) {
+            invalidateDOM();
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+static int s_autoIdGen = 1000;
+void walkAndCall(lua_State* L, int callbackIdx, LumeSharedPtr<HTP::Elem> node) {
+    if (!node) return;
+    const char* curId = node->props.get("id");
+    LumeString idStr;
+    if (!curId || !*curId) {
+        idStr = "_auto_elem_" + lume_to_string(s_autoIdGen++);
+        node->props.d.push_back({ "id", idStr });
+        HTP::g_domIdMap[idStr] = node;
+        curId = idStr.c_str();
+    }
+    lua_pushvalue(L, callbackIdx);
+    lua_newtable(L);
+    lua_pushstring(L, curId);
+    lua_setfield(L, -2, "id");
+    lua_pushstring(L, node->tag.c_str());
+    lua_setfield(L, -2, "tag");
+    lua_newtable(L);
+    for (const auto& p : node->props.d) {
+        lua_pushstring(L, p.second.c_str());
+        lua_setfield(L, -2, p.first.c_str());
+    }
+    lua_setfield(L, -2, "props");
+    if (lua_pcall(L, 1, 0, 0) != 0) {
+        consoleLog(LumeString("[WalkDOM Error] ") + lua_tostring(L, -1));
+        lua_pop(L, 1);
+        return;
+    }
+    auto childrenCopy = node->children;
+    for (auto& child : childrenCopy) {
+        walkAndCall(L, callbackIdx, child);
+    }
+}
+static int l_walk_dom(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    if (Plugins::g_activeCustomEngine && Plugins::g_activeCustomPageContext && Plugins::g_activeCustomEngine->get_root_node) {
+        HTP_NodeHandle foreignRoot = Plugins::g_activeCustomEngine->get_root_node(Plugins::g_activeCustomPageContext);
+        if (foreignRoot) {
+            walkAndCall(L, 1, LumeSharedPtr<HTP::Elem>((HTP::Elem*)foreignRoot));
+            return 0;
+        }
+    }
+    if (Plugins::g_activeProtocol && Plugins::g_activeCustomPageContext && Plugins::g_activeProtocol->get_root_node) {
+        HTP_NodeHandle foreignRoot = Plugins::g_activeProtocol->get_root_node(Plugins::g_activeCustomPageContext);
+        if (foreignRoot) {
+            walkAndCall(L, 1, LumeSharedPtr<HTP::Elem>((HTP::Elem*)foreignRoot));
+            return 0;
+        }
+    }
+    if (g_doc.root) {
+        walkAndCall(L, 1, g_doc.root);
+    }
+    return 0;
+}
 void registerGLConstants(lua_State* L) {
-    struct { const char* n; int v; } cs[] = {
+    struct {const char* n; int v;} cs[] = {
+        {"GL_GEOMETRY_SHADER", 0x8DD9},
+        {"GL_TESS_CONTROL_SHADER", 0x8E88},
+        {"GL_TESS_EVALUATION_SHADER", 0x8E87},
+        {"GL_UNIFORM_BUFFER", 0x8A11},
+        {"GL_PATCHES", 0x000E},
+        {"GL_PATCH_VERTICES", 0x8E72},
         {"GL_POINTS",GL_POINTS},{"GL_LINES",GL_LINES},{"GL_LINE_STRIP",GL_LINE_STRIP},{"GL_LINE_LOOP",GL_LINE_LOOP},
         {"GL_TRIANGLES",GL_TRIANGLES},{"GL_TRIANGLE_STRIP",GL_TRIANGLE_STRIP},{"GL_TRIANGLE_FAN",GL_TRIANGLE_FAN},
         {"GL_QUADS",GL_QUADS},{"GL_POLYGON",GL_POLYGON},{"GL_MODELVIEW",GL_MODELVIEW},{"GL_PROJECTION",GL_PROJECTION},
@@ -6603,6 +7996,9 @@ void registerGLConstants(lua_State* L) {
         {"GL_ONE_MINUS_SRC_ALPHA", 0x0303},
         {"GL_ONE", 1},
         {"GL_ZERO", 0},
+        {"GL_REPEAT", 0x2901},
+        {"GL_CLAMP_TO_EDGE", 0x812F},
+        {"GL_MIRRORED_REPEAT", 0x8370},
         {"GL_BACK", 0x0405},
         {"GL_FRONT", 0x0404},
         {"GL_FRONT_AND_BACK", 0x0408},
@@ -6619,6 +8015,13 @@ void registerGLConstants(lua_State* L) {
         {"GL_SHADER_STORAGE_BARRIER_BIT", 0x2000},
         {"GL_ALL_BARRIER_BITS", (int)0xFFFFFFFF},
         {"GL_TEXTURE_2D", 0x0DE1},
+        {"GL_COLOR_BUFFER_BIT", 0x00004000},
+        {"GL_DEPTH_BUFFER_BIT", 0x00000100},
+        {"GL_STENCIL_BUFFER_BIT", 0x00000400},
+        {"GL_TEXTURE0", 0x84C0},
+        {"GL_TEXTURE1", 0x84C1},
+        {"GL_TEXTURE2", 0x84C2},
+        {"GL_TEXTURE3", 0x84C3},
         {"GL_TEXTURE_MIN_FILTER", 0x2801},
         {"GL_TEXTURE_MAG_FILTER", 0x2800},
         {"GL_NEAREST", 0x2600},
@@ -6658,15 +8061,23 @@ void registerGLConstants(lua_State* L) {
         lua_setglobal(L, cs[i].n);
     }
 }
+static int lume_lua_panic_handler(lua_State* L) {
+    const char* msg = lua_tostring(L, -1);
+    consoleLog(LumeString("[FATAL LUA PANIC] ") + (msg ? msg : "Unknown fatal error"));
+    if (g_tabs.size() > 1) {
+        PostMessage(g_mainWnd, WM_APP + 100, (WPARAM)g_tabIdx, 0);
+    }
+    else {
+        LumeString* homeUrl = new LumeString("about:home");
+        PostMessage(g_mainWnd, WM_NAVIGATE_DEFERRED, (WPARAM)homeUrl, 0);
+    }
+    RaiseException(LUA_PANIC_CODE, 0, 0, nullptr);
+    return 0;
+}
 void init() {
     if (g_L) lua_close(g_L);
     g_L = luaL_newstate();
-    lua_atpanic(g_L, [](lua_State* L) -> int {
-        const char* msg = lua_tostring(L, -1);
-        consoleLog(LumeString("[FATAL LUA PANIC] ") + (msg ? msg : "Unknown fatal error"));
-        ExitProcess(1);
-        return 0;
-    });
+    lua_atpanic(g_L, lume_lua_panic_handler);
     luaL_requiref(g_L, "_G", luaopen_base, 1); lua_pop(g_L, 1);
     luaL_requiref(g_L, "table", luaopen_table, 1); lua_pop(g_L, 1);
     luaL_requiref(g_L, "string", luaopen_string, 1); lua_pop(g_L, 1);
@@ -6720,88 +8131,127 @@ void init() {
     lua_register(g_L, "download_async", l_download_async);
     lua_register(g_L, "download_status", l_download_status);
     lua_register(g_L, "json_parse", l_json_parse);
-    lua_register(g_L, "plugin_from_net", l_plugin_from_net);
     lua_register(g_L, "load_lua", l_load_lua);
     lua_register(g_L, "wasm_load", l_wasm_load);
     lua_register(g_L, "wasm_load_raw", l_wasm_load_raw);
     lua_register(g_L, "wasm_call", l_wasm_call);
-    lua_register(g_L, "canvas_clear", l_cv_clear);
-    lua_register(g_L, "canvas_rect", l_cv_rect);
-    lua_register(g_L, "canvas_circle", l_cv_circle);
-    lua_register(g_L, "canvas_line", l_cv_line);
-    lua_register(g_L, "canvas_text", l_cv_text);
+    lua_register(g_L, "is_loaded_plugin", l_is_loaded_plugin);
     lua_register(g_L, "gl_available", l_gl_available);
     lua_register(g_L, "gl_begin_render", l_gl_begin);
     lua_register(g_L, "gl_end_render", l_gl_end);
     lua_register(g_L, "gl_refresh", l_gl_refresh);
-    lua_register(g_L, "gl_clear", l_gl_clear);
     lua_register(g_L, "gl_viewport", l_gl_viewport);
+    lua_register(g_L, "gl_scissor", l_gl_scissor);
+    lua_register(g_L, "gl_clear", l_gl_clear);
+    lua_register(g_L, "gl_clear_color", l_gl_clear_color);
+    lua_register(g_L, "gl_clear_depth", l_gl_clear_depth);
+    lua_register(g_L, "gl_read_pixels", l_gl_read_pixels);
+    lua_register(g_L, "gl_set_texture_filter", l_gl_set_texture_filter);
+    lua_register(g_L, "gl_set_texture_wrap", l_gl_set_texture_wrap);
+    lua_register(g_L, "gl_bind_default_fbo", l_gl_bind_default_fbo);
+    lua_register(g_L, "vec3_normalize", l_vec3_normalize);
+    lua_register(g_L, "vec3_cross", l_vec3_cross);
+    lua_register(g_L, "vec3_dot", l_vec3_dot);
+    lua_register(g_L, "quat_from_euler", l_quat_from_euler);
+    lua_register(g_L, "quat_to_mat4", l_quat_to_mat4);
     lua_register(g_L, "gl_enable", l_gl_enable);
     lua_register(g_L, "gl_disable", l_gl_disable);
-    lua_register(g_L, "gl_create_program", l_gl_create_program);
-    lua_register(g_L, "gl_use_program", l_gl_use_program);
-    lua_register(g_L, "gl_create_mesh", l_gl_create_mesh);
-    lua_register(g_L, "gl_delete_mesh", l_gl_delete_mesh);
-    lua_register(g_L, "gl_draw_mesh", l_gl_draw_mesh);
-    lua_register(g_L, "gl_create_fbo", l_gl_create_fbo);
-    lua_register(g_L, "gl_bind_fbo", l_gl_bind_fbo);
-    lua_register(g_L, "gl_delete_fbo", l_gl_delete_fbo);
-    lua_register(g_L, "gl_draw_mesh_instanced", l_gl_draw_mesh_instanced);
+    lua_register(g_L, "gl_depth_func", l_gl_depth_func);
+    lua_register(g_L, "gl_depth_mask", l_gl_depth_mask);
     lua_register(g_L, "gl_cull_face", l_gl_cull_face);
     lua_register(g_L, "gl_front_face", l_gl_front_face);
-    lua_register(g_L, "gl_depth_mask", l_gl_depth_mask);
-    lua_register(g_L, "gl_depth_func", l_gl_depth_func);
     lua_register(g_L, "gl_polygon_mode", l_gl_polygon_mode);
-    lua_register(g_L, "gl_scissor", l_gl_scissor);
-    lua_register(g_L, "gl_update_mesh_sub", l_gl_update_mesh_sub);
+    lua_register(g_L, "gl_blend_func", l_gl_blend_func);
+    lua_register(g_L, "gl_blend_func_separate", l_gl_blend_func_separate);
+    lua_register(g_L, "gl_blend_equation", l_gl_blend_equation);
+    lua_register(g_L, "gl_blend_equation_separate", l_gl_blend_equation_separate);
+    lua_register(g_L, "gl_patch_parameteri", l_gl_patch_parameteri);
+    lua_register(g_L, "gl_enable_debug", l_gl_enable_debug);
+    lua_register(g_L, "gl_create_program", l_gl_create_program);
+    lua_register(g_L, "gl_use_program", l_gl_use_program);
+    lua_register(g_L, "gl_delete_program", l_gl_delete_program);
+    lua_register(g_L, "gl_create_compute_program", l_gl_create_compute_program);
+    lua_register(g_L, "gl_dispatch_compute", l_gl_dispatch_compute);
+    lua_register(g_L, "gl_uniform_1i", l_gl_uniform_1i);
     lua_register(g_L, "gl_uniform_1f", l_gl_uniform_1f);
     lua_register(g_L, "gl_uniform_2f", l_gl_uniform_2f);
     lua_register(g_L, "gl_uniform_3f", l_gl_uniform_3f);
+    lua_register(g_L, "gl_uniform_4f", l_gl_uniform_4f);
+    lua_register(g_L, "gl_uniform_mat4", l_gl_uniform_mat4);
     lua_register(g_L, "gl_uniform_mat4_array", l_gl_uniform_mat4_array);
-    lua_register(g_L, "gl_load_cubemap", l_gl_load_cubemap);
-    lua_register(g_L, "gl_update_texture_rect", l_gl_update_texture_rect);
-    lua_register(g_L, "gl_create_texture_3d", l_gl_create_texture_3d);
-    lua_register(g_L, "gl_create_compute_program", l_gl_create_compute_program);
-    lua_register(g_L, "gl_dispatch_compute", l_gl_dispatch_compute);
-    lua_register(g_L, "gl_memory_barrier", l_gl_memory_barrier);
+    lua_register(g_L, "gl_get_uniform_block_index", l_gl_get_uniform_block_index);
+    lua_register(g_L, "gl_uniform_block_binding", l_gl_uniform_block_binding);
+    lua_register(g_L, "gl_create_mesh", l_gl_create_mesh);
+    lua_register(g_L, "gl_create_buffer", l_gl_create_buffer);
+    lua_register(g_L, "gl_update_mesh_sub", l_gl_update_mesh_sub);
+    lua_register(g_L, "gl_draw_mesh", l_gl_draw_mesh);
+    lua_register(g_L, "gl_draw_buffer", l_gl_draw_buffer);
+    lua_register(g_L, "gl_draw_mesh_instanced", l_gl_draw_mesh_instanced);
+    lua_register(g_L, "gl_delete_mesh", l_gl_delete_mesh);
     lua_register(g_L, "gl_create_ssbo", l_gl_create_ssbo);
     lua_register(g_L, "gl_read_ssbo", l_gl_read_ssbo);
-    lua_register(g_L, "gl_uniform_mat4", l_gl_uniform_mat4);
-    lua_register(g_L, "gl_uniform_4f", l_gl_uniform_4f);
+    lua_register(g_L, "gl_bind_buffer_base", l_gl_bind_buffer_base);
+    lua_register(g_L, "gl_bind_buffer_range", l_gl_bind_buffer_range);
+    lua_register(g_L, "gl_update_buffer", l_gl_update_buffer);
+    lua_register(g_L, "gl_memory_barrier", l_gl_memory_barrier);
+    lua_register(g_L, "gl_active_texture", l_gl_active_texture);
+    lua_register(g_L, "gl_bind_texture", l_gl_bind_texture);
+    lua_register(g_L, "gl_load_texture", l_gl_load_texture);
+    lua_register(g_L, "gl_load_texture_mipmapped", l_gl_load_texture_mipmapped);
+    lua_register(g_L, "gl_load_cubemap", l_gl_load_cubemap);
+    lua_register(g_L, "gl_create_texture_3d", l_gl_create_texture_3d);
+    lua_register(g_L, "gl_update_texture_sub", l_gl_update_texture_sub);
+    lua_register(g_L, "gl_update_texture_rect", l_gl_update_texture_rect);
+    lua_register(g_L, "gl_tex_parameteri", l_gl_tex_parameteri);
+    lua_register(g_L, "gl_tex_storage_2d", l_gl_tex_storage_2d);
+    lua_register(g_L, "gl_tex_storage_3d", l_gl_tex_storage_3d);
+    lua_register(g_L, "gl_tex_image_2d_multisample", l_gl_tex_image_2d_multisample);
+    lua_register(g_L, "gl_delete_texture", l_gl_delete_texture);
+    lua_register(g_L, "gl_create_sampler", l_gl_create_sampler);
+    lua_register(g_L, "gl_bind_sampler", l_gl_bind_sampler);
+    lua_register(g_L, "gl_sampler_parameteri", l_gl_sampler_parameteri);
+    lua_register(g_L, "gl_delete_sampler", l_gl_delete_sampler);
+    lua_register(g_L, "gl_create_fbo", l_gl_create_fbo);
+    lua_register(g_L, "gl_bind_fbo", l_gl_bind_fbo);
+    lua_register(g_L, "gl_delete_fbo", l_gl_delete_fbo);
+    lua_register(g_L, "gl_load_bbmodel", l_gl_load_bbmodel);
+    lua_register(g_L, "gl_load_obj", l_gl_load_obj);
+    lua_register(g_L, "gl_print", l_gl_print);
     lua_register(g_L, "mat4_transform", l_mat4_transform);
     lua_register(g_L, "mat4_ortho", l_mat4_ortho);
     lua_register(g_L, "mat4_perspective", l_mat4_perspective);
     lua_register(g_L, "mat4_lookat", l_mat4_lookat);
     lua_register(g_L, "mat4_mul", l_mat4_mul);
+    lua_register(g_L, "mat4_rotate_x", l_mat4_rotate_x);
     lua_register(g_L, "mat4_rotate_y", l_mat4_rotate_y);
-    lua_register(g_L, "gl_blend_func", l_gl_blend_func);
-    lua_register(g_L, "gl_bind_texture", l_gl_bind_texture);
-    lua_register(g_L, "gl_uniform_1i", l_gl_uniform_1i);
-    lua_register(g_L, "gl_text_coord2f", l_gl_text_coord2f);
-    lua_register(g_L, "gl_load_texture", l_gl_load_texture);
-    lua_register(g_L, "gl_load_bbmodel", l_gl_load_bbmodel);
-    lua_register(g_L, "gl_load_obj", l_gl_load_obj);
+    lua_register(g_L, "mat4_rotate_z", l_mat4_rotate_z);
+    lua_register(g_L, "clipboard_set", l_clipboard_set);
+    lua_register(g_L, "set_cursor_visible", l_set_cursor_visible);
+    lua_register(g_L, "gl_color_mask", l_gl_color_mask);
     lua_register(g_L, "load_ttf", l_load_ttf);
-    lua_register(g_L, "gl_delete_texture", l_gl_delete_texture);
-    lua_register(g_L, "gl_tex_parameteri", l_gl_tex_parameteri);
-    lua_register(g_L, "gl_create_buffer", l_gl_create_buffer);
-    lua_register(g_L, "gl_draw_buffer", l_gl_draw_buffer);
-    lua_register(g_L, "gl_load_texture_mipmapped", l_gl_load_texture_mipmapped);
-    lua_register(g_L, "gl_update_texture_sub", l_gl_update_texture_sub);
-    lua_register(g_L, "gl_print", l_gl_print);
+    lua_register(g_L, "walk_dom", l_walk_dom);
+    lua_register(g_L, "remove_node", l_remove_node);
     registerGLConstants(g_L);
     Plugins::initAllPlugins(g_L);
 }
-void exec(const LumeString& code) {
+void exec(const char* code) {
+    if (!code || !*code) return;
     if (!g_L) init();
-    if (luaL_dostring(g_L, code.c_str()) != 0) {
-        const char* e = lua_tostring(g_L, -1);
-        const char* msg = e ? e : "Unknown error";
-        OutputDebugStringA(msg);
-        OutputDebugStringA("\n");
-        consoleLog(LumeString("[LUA ERROR] ") + msg);
-        lua_pop(g_L, 1);
+    __try {
+        if (luaL_dostring(g_L, code) != 0) {
+            const char* e = lua_tostring(g_L, -1);
+            const char* msg = e ? e : "Unknown error";
+            OutputDebugStringA(msg);
+            OutputDebugStringA("\n");
+            consoleLog(LumeString("[LUA ERROR] ") + msg);
+            lua_pop(g_L, 1);
+        }
     }
+    __except (GetExceptionCode() == LUA_PANIC_CODE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    }
+}
+inline void exec(const LumeString& code) {
+    exec(code.c_str());
 }
 void reset() {
     for (auto cb : Plugins::g_onResetCallbacks) {
@@ -6818,6 +8268,7 @@ void reset() {
     for (auto& kv : g_canvasClickRefs) {
         if (g_L) luaL_unref(g_L, LUA_REGISTRYINDEX, kv.second);
     }
+    CustomShaders::clear();
     g_canvasClickRefs.clear();
     g_timerRefs.clear();
     g_mouseWheelDelta = 0;
@@ -6826,11 +8277,12 @@ void reset() {
     if (g_keyDownRef != LUA_NOREF && g_L) luaL_unref(g_L, LUA_REGISTRYINDEX, g_keyDownRef);
     g_keyDownRef = LUA_NOREF;
     Bindings::reset();
-    Canvas::g_bufs.clear();
     GLCanvas::destroyAll();
     ImageCache::clear();
     WasmEngine::clear();
     ModernGL::clear();
+    clearAllFBOs();
+    ScriptGL::clearTextures();
     CoreText::clear();
     GLModelCache::clear();
     GradientText::cleanupBuffers();
@@ -6840,6 +8292,12 @@ void reset() {
     }
 }
 }
+#ifdef g_doc
+#undef g_doc
+#endif
+#ifdef g_curUrl
+#undef g_curUrl
+#endif
 struct PendingPage {
     LumeString body;
     LumeString url;
@@ -6847,15 +8305,43 @@ struct PendingPage {
     int navId = 0;
     bool isHistoryNav = false;
 };
-LumeVector<PendingPage> g_pendingPages_arr[MAX_LUME_TABS];
+LumeVector<PendingPage> g_pendingPages;
 LumeMutex g_pageMutex;
-int g_currentNavId_arr[MAX_LUME_TABS] = {0};
-LumeString g_curUrl_arr[MAX_LUME_TABS];
-#define g_pendingPages g_pendingPages_arr[g_tabIdx]
-#define g_currentNavId g_currentNavId_arr[g_tabIdx]
-#define g_curUrl g_curUrl_arr[g_tabIdx]
+namespace HTP {
+    LumeMap<LumeString, LumeSharedPtr<HTP::Elem>> g_domIdMap;
+}
+HTP::Doc g_doc;
+LumeString g_curUrl;
+LumeVector<LumeString> g_hist;
+int g_histPos = -1;
+int g_currentNavId = 0;
+bool extractFlag(LumeString& url, const char* flag) {
+    while (!url.empty() && (url.back() == ' ' || url.back() == '\t' || url.back() == '\r' || url.back() == '\n')) {
+        url.pop_back();
+    }
+    size_t flagLen = 0;
+    while (flag[flagLen]) flagLen++;
+    if (url.length() >= flagLen) {
+        size_t pos = url.length() - flagLen;
+        bool match = true;
+        for (size_t i = 0; i < flagLen; ++i) {
+            char c1 = url[pos + i];
+            char c2 = flag[i];
+            if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+            if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+            if (c1 != c2) { match = false; break; }
+        }
+        if (match) {
+            url.erase(pos, flagLen);
+            while (!url.empty() && (url.back() == ' ' || url.back() == '\t')) url.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
 LumeString resolveUrl(const LumeString& url, const LumeString& baseUrl) {
     LumeString target = url;
+    bool baseIsRemote = (baseUrl.find("http://") == 0 || baseUrl.find("https://") == 0);
     if (target.find("file://") == 0) {
         LumeString pathPart = target.substr(7);
         if (pathPart.find(':') == LumeString::npos && pathPart.find('/') != 0 && pathPart.find('\\') != 0) {
@@ -6863,6 +8349,11 @@ LumeString resolveUrl(const LumeString& url, const LumeString& baseUrl) {
         }
         else {
             return target;
+        }
+    }
+    if (baseIsRemote) {
+        if (target.find("file://") == 0 || (target.length() >= 2 && target[1] == ':')) {
+            return "about:blank";
         }
     }
     else if (target.find("://") != LumeString::npos) {
@@ -7041,6 +8532,16 @@ namespace AARenderer {
         }
     };
     static AASurface g_surf;
+    inline void cleanup() {
+        if (g_surf.dc) {
+            SelectObject(g_surf.dc, g_surf.oldBmp);
+            DeleteObject(g_surf.bmp);
+            DeleteDC(g_surf.dc);
+            g_surf.dc = nullptr;
+            g_surf.w = 0;
+            g_surf.h = 0;
+        }
+    }
     inline void drawAALineSegment(BYTE* bits, int bufW, int bufH, float x0, float y0, float x1, float y1, HTP::Color col, float thickness) {
         float dx = x1 - x0;
         float dy = y1 - y0;
@@ -7087,11 +8588,414 @@ namespace AARenderer {
         }
     }
 }
+namespace CustomShaders {
+    struct ShaderPass {
+        GLuint prog = 0;
+        GLuint vao = 0;
+        GLuint vbo = 0;
+        GLint uOrtho = -1;
+        GLint uRes = -1;
+        GLint uTime = -1;
+        GLint uMouse = -1;
+        GLint uScroll = -1;
+        GLint uRadius = -1;
+        GLint uBox = -1;
+        GLint uOpacity = -1;
+        bool valid = false;
+    };
+    static LumeMap<LumeString, ShaderPass> g_shaders;
+    static const char* kShaderVS =
+        "#version 330 core\n"
+        "layout(location = 0) in vec2 aPos;\n"
+        "uniform mat4 uOrtho;\n"
+        "uniform vec4 u_box;\n"
+        "out vec2 vLocalPos;\n"
+        "void main() {\n"
+        "    gl_Position = uOrtho * vec4(aPos, 0.0, 1.0);\n"
+        "    vLocalPos = aPos - u_box.xy;\n"
+        "}\n";
+    inline ShaderPass compileShader(const LumeString& userCode) {
+        ShaderPass pass = {};
+        if (userCode.empty() || !glCreateShader) return pass;
+        LumeString fsSrc =
+            "#version 330 core\n"
+            "in vec2 vLocalPos;\n"
+            "out vec4 FragColor;\n"
+            "uniform vec2 u_resolution;\n"
+            "uniform float u_time;\n"
+            "uniform vec2 u_mouse;\n"
+            "uniform float u_scroll;\n"
+            "uniform float u_radius;\n"
+            "uniform float u_opacity;\n"
+            "uniform vec4 u_box;\n"
+            "#define iResolution vec3(u_resolution, 1.0)\n"
+            "#define iTime u_time\n"
+            "#define iMouse vec4(u_mouse, 0.0, 0.0)\n"
+            "float roundedBoxSDF(vec2 p, vec2 b, float r) {\n"
+            "    vec2 q = abs(p) - b + vec2(r);\n"
+            "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+            "}\n"
+            + userCode + "\n"
+            "void main() {\n"
+            "    if (u_radius > 0.0) {\n"
+            "        vec2 halfSize = u_box.zw * 0.5;\n"
+            "        float dist = roundedBoxSDF(vLocalPos - halfSize, halfSize, u_radius);\n"
+            "        if (dist > 0.5) discard;\n"
+            "    }\n"
+            "    vec4 col = vec4(0.0);\n"
+            "    vec2 fc = vec2(vLocalPos.x, u_resolution.y - vLocalPos.y);\n"
+            "    mainImage(col, fc);\n"
+            "    float alpha = col.a * u_opacity;\n"
+            "    if (u_radius > 0.0) {\n"
+            "        vec2 halfSize = u_box.zw * 0.5;\n"
+            "        float dist = roundedBoxSDF(vLocalPos - halfSize, halfSize, u_radius);\n"
+            "        alpha *= clamp(0.5 - dist, 0.0, 1.0);\n"
+            "    }\n"
+            "    FragColor = vec4(col.rgb, alpha);\n"
+            "}\n";
+        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        const char* vsPtr = kShaderVS;
+        glShaderSource(vs, 1, &vsPtr, nullptr);
+        glCompileShader(vs);
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        const char* fsPtr = fsSrc.c_str();
+        glShaderSource(fs, 1, &fsPtr, nullptr);
+        glCompileShader(fs);
+        GLint ok = 0;
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[1024] = {};
+            glGetShaderInfoLog(fs, 1024, nullptr, log);
+            consoleLog(LumeString("[Custom Shader Error] ") + log);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            return pass;
+        }
+        pass.prog = glCreateProgram();
+        glAttachShader(pass.prog, vs);
+        glAttachShader(pass.prog, fs);
+        glLinkProgram(pass.prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        pass.uOrtho = glGetUniformLocation(pass.prog, "uOrtho");
+        pass.uRes = glGetUniformLocation(pass.prog, "u_resolution");
+        pass.uTime = glGetUniformLocation(pass.prog, "u_time");
+        pass.uMouse = glGetUniformLocation(pass.prog, "u_mouse");
+        pass.uScroll = glGetUniformLocation(pass.prog, "u_scroll");
+        pass.uRadius = glGetUniformLocation(pass.prog, "u_radius");
+        pass.uBox = glGetUniformLocation(pass.prog, "u_box");
+        pass.uOpacity = glGetUniformLocation(pass.prog, "u_opacity");
+        glGenVertexArrays(1, &pass.vao);
+        glGenBuffers(1, &pass.vbo);
+        glBindVertexArray(pass.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, pass.vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        pass.valid = true;
+        return pass;
+    }
+    inline ShaderPass& get(const LumeString& code) {
+        auto it = g_shaders.find(code);
+        if (it != g_shaders.end()) return it->second;
+        g_shaders[code] = compileShader(code);
+        return g_shaders[code];
+    }
+    void clear() {
+        if (!PageViewportGL::makeCurrent()) return;
+        for (auto& kv : g_shaders) {
+            if (kv.second.prog) glDeleteProgram(kv.second.prog);
+            if (kv.second.vao) glDeleteVertexArrays(1, &kv.second.vao);
+            if (kv.second.vbo) glDeleteBuffers(1, &kv.second.vbo);
+        }
+        g_shaders.clear();
+        wglMakeCurrent(nullptr, nullptr);
+    }
+}
+namespace SVGParser {
+    struct Point { float x, y; };
+    struct SubPath {
+        LumeVector<Point> pts;
+        bool closed = false;
+    };
+    inline void skipSep(const char*& p) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+    }
+    inline float parseNum(const char*& p) {
+        skipSep(p);
+        bool neg = false;
+        if (*p == '-') {
+            neg = true;
+            p++;
+        }
+        else if (*p == '+') {
+            p++;
+        }
+        float val = 0.0f;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10.0f + (float)(*p - '0');
+            p++;
+        }
+        if (*p == '.') {
+            p++;
+            float frac = 0.1f;
+            while (*p >= '0' && *p <= '9') {
+                val += (float)(*p - '0') * frac;
+                frac *= 0.1f;
+                p++;
+            }
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            bool eNeg = false;
+            if (*p == '-') {
+                eNeg = true;
+                p++;
+            }
+            else if (*p == '+') p++;
+            int exp = 0;
+            while (*p >= '0' && *p <= '9') {
+                exp = exp * 10 + (*p - '0');
+                p++;
+            }
+            float mult = 1.0f;
+            for (int i = 0; i < exp; ++i) mult *= 10.0f;
+            val = eNeg ? (val / mult) : (val * mult);
+        }
+        return neg ? -val : val;
+    }
+    inline float l_clamp(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+    inline float l_acos(float x) {
+        x = l_clamp(x, -1.0f, 1.0f);
+        float neg = (x < 0.0f) ? 1.0f : 0.0f;
+        x = fabsf(x);
+        float ret = -0.0187293f;
+        ret = ret * x + 0.0742610f;
+        ret = ret * x - 0.2121144f;
+        ret = ret * x + 1.5707288f;
+        ret = ret * sqrtf(1.0f - x);
+        ret = ret - 2.0f * neg * ret;
+        return neg * 3.1415926535f + ret;
+    }
+    inline float calcVectorAngle(float ux, float uy, float vx, float vy) {
+        float dot = ux * vx + uy * vy;
+        float len = sqrtf((ux * ux + uy * uy) * (vx * vx + vy * vy));
+        if (len <= 0.00001f) return 0.0f;
+        float a = l_acos(dot / len);
+        return ((ux * vy - uy * vx) < 0.0f) ? -a : a;
+    }
+    inline void addSvgArc(LumeVector<Point>& pts, float x1, float y1, float x2, float y2, float rx, float ry, float phi, bool fa, bool fs) {
+        if (rx <= 0.001f || ry <= 0.001f) {
+            pts.push_back({x2, y2});
+            return;
+        }
+        float dx = (x1 - x2) * 0.5f, dy = (y1 - y2) * 0.5f;
+        float cosPhi = cosf(phi), sinPhi = sinf(phi);
+        float x1p = cosPhi * dx + sinPhi * dy, y1p = -sinPhi * dx + cosPhi * dy;
+        float rxSq = rx * rx, rySq = ry * ry;
+        float x1pSq = x1p * x1p, y1pSq = y1p * y1p;
+        float radCheck = x1pSq / rxSq + y1pSq / rySq;
+        if (radCheck > 1.0f) {
+            float s = sqrtf(radCheck);
+            rx *= s; ry *= s;
+            rxSq = rx * rx; rySq = ry * ry;
+        }
+        float sign = (fa == fs) ? -1.0f : 1.0f;
+        float sq = (rxSq * rySq - rxSq * y1pSq - rySq * x1pSq) / (rxSq * y1pSq + rySq * x1pSq);
+        if (sq < 0.0f) sq = 0.0f;
+        float coef = sign * sqrtf(sq);
+        float cxp = coef * ((rx * y1p) / ry);
+        float cyp = coef * (-(ry * x1p) / rx);
+        float cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5f;
+        float cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5f;
+        float theta1 = calcVectorAngle(1.0f, 0.0f, (x1p - cxp) / rx, (y1p - cyp) / ry);
+        float dtheta = calcVectorAngle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+        if (!fs && dtheta > 0.0f) dtheta -= 6.2831853f;
+        else if (fs && dtheta < 0.0f) dtheta += 6.2831853f;
+        int segs = (int)(fabsf(dtheta) / 0.785398f) + 1;
+        if (segs < 2) segs = 2;
+        if (segs > 16) segs = 16;
+        for (int i = 1; i <= segs; ++i) {
+            float th = theta1 + dtheta * ((float)i / (float)segs);
+            float px = cosPhi * (rx * cosf(th)) - sinPhi * (ry * sinf(th)) + cx;
+            float py = sinPhi * (rx * cosf(th)) + cosPhi * (ry * sinf(th)) + cy;
+            pts.push_back({px, py});
+        }
+    }
+    inline void evalCubic(LumeVector<Point>& pts, Point p0, Point p1, Point p2, Point p3, int steps = 6) {
+        for (int i = 1; i <= steps; ++i) {
+            float t = (float)i / (float)steps;
+            float it = 1.0f - t;
+            float x = it * it * it * p0.x + 3.0f * it * it * t * p1.x + 3.0f * it * t * t * p2.x + t * t * t * p3.x;
+            float y = it * it * it * p0.y + 3.0f * it * it * t * p1.y + 3.0f * it * t * t * p2.y + t * t * t * p3.y;
+            pts.push_back({x, y});
+        }
+    }
+    inline void updateBounds(float x, float y, float& minX, float& minY, float& maxX, float& maxY) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+    }
+    inline void parsePath(const char* d, LumeVector<SubPath>& outPaths, float& minX, float& minY, float& maxX, float& maxY) {
+        if (!d || !*d) return;
+        const char* p = d;
+        float curX = 0, curY = 0;
+        float startX = 0, startY = 0;
+        Point lastCubicControl = {0, 0};
+        char lastCmd = 0;
+        minX = 1e9f; minY = 1e9f; maxX = -1e9f; maxY = -1e9f;
+        SubPath curPath;
+        while (*p) {
+            skipSep(p);
+            if (!*p) break;
+            char c = *p;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                lastCmd = c;
+                p++;
+            }
+            bool rel = (lastCmd >= 'a' && lastCmd <= 'z');
+            char cmd = rel ? (char)(lastCmd - 32) : lastCmd;
+            if (cmd == 'M') {
+                if (!curPath.pts.empty()) {
+                    outPaths.push_back(curPath);
+                    curPath.pts.clear();
+                    curPath.closed = false;
+                }
+                float x = parseNum(p);
+                float y = parseNum(p);
+                curX = rel ? (curX + x) : x;
+                curY = rel ? (curY + y) : y;
+                startX = curX; startY = curY;
+                curPath.pts.push_back({curX, curY});
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+                lastCmd = rel ? 'l' : 'L';
+            }
+            else if (cmd == 'L') {
+                float x = parseNum(p);
+                float y = parseNum(p);
+                curX = rel ? (curX + x) : x;
+                curY = rel ? (curY + y) : y;
+                curPath.pts.push_back({curX, curY});
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'H') {
+                float x = parseNum(p);
+                curX = rel ? (curX + x) : x;
+                curPath.pts.push_back({curX, curY});
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'V') {
+                float y = parseNum(p);
+                curY = rel ? (curY + y) : y;
+                curPath.pts.push_back({curX, curY});
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'C') {
+                float x1 = parseNum(p), y1 = parseNum(p);
+                float x2 = parseNum(p), y2 = parseNum(p);
+                float x  = parseNum(p), y  = parseNum(p);
+                Point p0 = {curX, curY};
+                Point p1 = {rel ? (curX + x1) : x1, rel ? (curY + y1) : y1};
+                Point p2 = {rel ? (curX + x2) : x2, rel ? (curY + y2) : y2};
+                Point p3 = {rel ? (curX + x)  : x,  rel ? (curY + y)  : y};
+                evalCubic(curPath.pts, p0, p1, p2, p3);
+                curX = p3.x; curY = p3.y;
+                lastCubicControl = p2;
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+                updateBounds(p1.x, p1.y, minX, minY, maxX, maxY);
+                updateBounds(p2.x, p2.y, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'S') {
+                Point p1 = {curX * 2.0f - lastCubicControl.x, curY * 2.0f - lastCubicControl.y};
+                float x2 = parseNum(p), y2 = parseNum(p);
+                float x  = parseNum(p), y  = parseNum(p);
+                Point p0 = {curX, curY};
+                Point p2 = {rel ? (curX + x2) : x2, rel ? (curY + y2) : y2};
+                Point p3 = {rel ? (curX + x)  : x,  rel ? (curY + y)  : y};
+                evalCubic(curPath.pts, p0, p1, p2, p3);
+                curX = p3.x; curY = p3.y;
+                lastCubicControl = p2;
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+                updateBounds(p2.x, p2.y, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'A') {
+                float rx = fabsf(parseNum(p));
+                float ry = fabsf(parseNum(p));
+                float rot = parseNum(p) * 0.01745329f;
+                float largeArc = parseNum(p);
+                float sweep = parseNum(p);
+                float x = parseNum(p);
+                float y = parseNum(p);
+                float targetX = rel ? (curX + x) : x;
+                float targetY = rel ? (curY + y) : y;
+
+                addSvgArc(curPath.pts, curX, curY, targetX, targetY, rx, ry, rot, largeArc > 0.5f, sweep > 0.5f);
+                curX = targetX; curY = targetY;
+                updateBounds(curX, curY, minX, minY, maxX, maxY);
+            }
+            else if (cmd == 'Z') {
+                curPath.closed = true;
+                curX = startX; curY = startY;
+                outPaths.push_back(curPath);
+                curPath.pts.clear();
+                curPath.closed = false;
+            }
+            else {
+                p++;
+            }
+        }
+        if (!curPath.pts.empty()) {
+            outPaths.push_back(curPath);
+        }
+    }
+}
+static LumeMap<LumeString, GLuint> s_glTexCache;
+inline GLuint getGLTextureForImage(const LumeString& url, Gdiplus::Image* img) {
+    if (url.empty() || !img) return 0;
+    auto it = s_glTexCache.find(url);
+    if (it != s_glTexCache.end()) return it->second;
+    int w = img->GetWidth();
+    int h = img->GetHeight();
+    if (w <= 0 || h <= 0) return 0;
+    Gdiplus::Bitmap* bmp = (Gdiplus::Bitmap*)img;
+    Gdiplus::Rect rect(0, 0, w, h);
+    Gdiplus::BitmapData data;
+    if (bmp->LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+        GLuint tid = 0;
+        glGenTextures(1, &tid);
+        glBindTexture(GL_TEXTURE_2D, tid);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        LumeVector<unsigned char> px(w * h * 4);
+        const unsigned char* src = (const unsigned char*)data.Scan0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int s_idx = y * data.Stride + x * 4;
+                int d_idx = (y * w + x) * 4;
+                px[d_idx + 0] = src[s_idx + 2];
+                px[d_idx + 1] = src[s_idx + 1];
+                px[d_idx + 2] = src[s_idx + 0];
+                px[d_idx + 3] = src[s_idx + 3];
+            }
+        }
+        bmp->UnlockBits(&data);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        s_glTexCache[url] = tid;
+        return tid;
+    }
+    return 0;
+}
 namespace Render {
     struct Hit {
         RECT r;
         LumeString url, action, elemId;
+        const HTP::Elem* targetElem = nullptr;
         bool isInput = false, isBtn = false, isGLCanvas = false;
+        bool isExternal = false;
         LumeString canvasId;
         int canvasW = 0, canvasH = 0;
         int zIndex = 0;
@@ -7104,7 +9008,6 @@ namespace Render {
         CMD_LINK,
         CMD_BUTTON,
         CMD_INPUT,
-        CMD_CANVAS,
         CMD_GL_CANVAS,
         CMD_DIVIDER,
         CMD_ITEM,
@@ -7114,6 +9017,8 @@ namespace Render {
         CMD_SLIDER,
         CMD_TOGGLE,
         CMD_PARTICLES,
+        CMD_SHADER,
+        CMD_ICON,
         CMD_CUSTOM_TAG
     };
     struct RenderCmd {
@@ -7122,13 +9027,13 @@ namespace Render {
         int top = 0;
         int bottom = 0;
         int x = 0, y = 0, w = 0, h = 0;
+        int fontSize = 15;
         HTP::Color col1, col2;
         int param1 = 0, param2 = 0;
         float floatParam = 0.0f;
         HFONT font = nullptr;
         LumeString text;
         LumeSharedPtr<Gdiplus::Image> img;
-        LumeSharedPtr<Canvas::Buf> cb;
         LumeSharedPtr<HTP::Elem> elem;
         LumeVector<POINT> points;
         CustomTagHandler customHandler;
@@ -7265,7 +9170,10 @@ namespace Render {
         }
         uint64_t hashText(const char* str, int w, HFONT f) {
             uint64_t h = 2166136261u;
-            while (*str) { h ^= (uint8_t)*str++; h *= 16777619u; }
+            while (*str) {
+                h ^= (uint8_t)*str++;
+                h *= 16777619u;
+            }
             h ^= (uint64_t)w; h *= 16777619u;
             h ^= (uint64_t)(uintptr_t)f;
             return h;
@@ -7289,15 +9197,17 @@ namespace Render {
             const char* pCur = getRefPtr(e->props, "cursor");
             bool hasUrl = (pUrl[0] != '\0');
             bool hasAct = (pAct[0] != '\0');
-            bool hasLuaClick = (pId[0] != '\0' && Bindings::g_clicks.find(pId) != Bindings::g_clicks.end());
+            bool hasLuaClick = (pId && pId[0] != '\0' && Bindings::g_clicks.find(pId) != Bindings::g_clicks.end());
             bool isPointer = fast_streq(pCur, "pointer");
-            if (hasUrl || hasAct || hasLuaClick || isPointer) {
+            bool hasStylesState = (e->props.hover.size() > 0 || e->props.active.size() > 0);
+            if (hasUrl || hasAct || hasLuaClick || isPointer || hasStylesState) {
                 Hit h;
                 h.r = { hx, hy, hx + hw, hy + hh };
                 LumeString u = hasUrl ? pUrl : pAct;
                 if (!u.empty()) h.url = resolveUrl(u, g_curUrl);
                 h.action = pAct;
-                h.elemId = pId;
+                h.elemId = pId ? pId : "";
+                h.targetElem = e.get();
                 h.isBtn = true;
                 h.zIndex = hz;
                 pH->push_back(h);
@@ -7334,7 +9244,9 @@ namespace Render {
                 res = e->props.getInt("height", 200) + 8;
                 break;
             case HTP::EType::SCRIPT:
-                res = 0; break;
+            case HTP::EType::STYLE:
+                res = 0;
+                break;
             case HTP::EType::BLOCK: case HTP::EType::COLUMN: {
                 int h = e->props.getInt("padding", 10) * 2 + e->props.getInt("margin", 5) * 2;
                 for (auto& c : e->children) h += estH(c);
@@ -7367,6 +9279,9 @@ namespace Render {
                 break;
             case HTP::EType::PARTICLES:
                 res = e->props.getInt("height", 150);
+                break;
+            case HTP::EType::SHADER:
+                res = e->props.getBool("floating", false) ? 0 : (e->props.getInt("height", 200) + e->props.getInt("margin", 0) * 2);
                 break;
             case HTP::EType::UNKNOWN: {
                 auto it = Plugins::g_customTags.find(e->tag);
@@ -7452,74 +9367,47 @@ namespace Render {
                 }
                 break;
             }
-            case HTP::EType::UNKNOWN: {
-                auto it = Plugins::g_customTags.find(e->tag);
-                if (it != Plugins::g_customTags.end()) {
-                    int z = e->props.getInt("z-index", 0);
-                    int eh = estH(e);
-                    int ew = estW(e, mw);
-                    int drawY = y;
-                    if (it->second.render) {
-                        RenderCmd cmd;
-                        cmd.type = CMD_CUSTOM_TAG;
-                        cmd.zIndex = z;
-                        cmd.top = drawY;
-                        cmd.bottom = drawY + eh;
-                        cmd.x = x; cmd.y = drawY; cmd.w = ew; cmd.h = eh;
-                        cmd.elem = e;
-                        cmd.customHandler = it->second;
-                        renderQueue.push_back(cmd);
-                    }
-                    if (pH && it->second.on_click) {
-                        Hit h; h.r = { x, drawY, x + ew, drawY + eh };
-                        h.elemId = e->tag;
-                        h.customData = e.get();
-                        h.canvasId = (const char*)e.get();
-                        h.zIndex = z;
-                        pH->push_back(h);
-                    }
-                    curY = y + eh;
-                }
-                else {
-                    int cy = y;
-                    for (auto& c : e->children) {
-                        draw(refDC, c, x, cy, mw, currentAlign);
-                        cy = curY;
-                    }
-                }
-                break;
-            }
             case HTP::EType::SCRIPT:
+            case HTP::EType::STYLE:
                 curY = y;
                 break;
             case HTP::EType::ROW: {
-                int mar = e->props.getInt("margin", 5), pad = e->props.getInt("padding", 0), gap = e->props.getInt("gap", 10);
-                int nc = 0, fw = 0, fc = 0, totalContentWidth = 0;
+                int mar = e->props.getInt("margin", 0), pad = e->props.getInt("padding", 0), gap = e->props.getInt("gap", 6);
+                int nc = 0, fw = 0, fc = 0;
+                int totalContentWidth = 0;
                 for (auto& c : e->children) {
-                    nc++; int w = c->props.getInt("width", 0);
+                    nc++;
+                    int w = c->props.getInt("width", 0);
                     if (w > 0) {
-                        fw += w; totalContentWidth += w;
+                        fw += w;
+                        totalContentWidth += w;
                     }
                     else {
-                        fc++; int est = estW(c, 0);
-                        if (est > 0) {
-                            fw += est;
-                            totalContentWidth += est;
-                        }
+                        fc++;
                     }
                 }
-                if (nc > 1) totalContentWidth += gap * (nc - 1);
-                int avail = mw - mar * 2 - pad * 2, flexW = 0;
+                int totalGaps = (nc > 1) ? gap * (nc - 1) : 0;
+                totalContentWidth += totalGaps;
+                int avail = mw - mar * 2 - pad * 2;
                 if (avail < 1) avail = 1;
-                if (fc > 0 && avail > fw) flexW = (avail - fw) / fc;
-                if (flexW < 50 && fc > 0) flexW = 50;
+                int flexW = 0;
+                if (fc > 0 && avail > (fw + totalGaps)) {
+                    flexW = (avail - fw - totalGaps) / fc;
+                }
+                if (flexW < 10 && fc > 0) flexW = 10;
                 int cx = x + mar + pad;
-                if (currentAlign == "center" && totalContentWidth < avail) cx = x + mar + pad + (avail - totalContentWidth) / 2;
-                else if (currentAlign == "right" && totalContentWidth < avail) cx = x + mar + pad + (avail - totalContentWidth);
+                if (fc == 0) {
+                    if (currentAlign == "center" && totalContentWidth < avail) {
+                        cx = x + mar + pad + (avail - totalContentWidth) / 2;
+                    }
+                    else if (currentAlign == "right" && totalContentWidth < avail) {
+                        cx = x + mar + pad + (avail - totalContentWidth);
+                    }
+                }
                 int ry = y + mar, maxH = 0;
                 for (auto& c : e->children) {
                     int cw = c->props.getInt("width", 0);
-                    if (cw == 0) cw = estW(c, flexW > 0 ? flexW : 100);
+                    if (cw == 0) cw = (flexW > 0) ? flexW : estW(c, 100);
                     int sv = curY;
                     curY = ry;
                     draw(refDC, c, cx, ry, cw, "left");
@@ -7551,6 +9439,8 @@ namespace Render {
                     cmd.col1 = HTP::Color::fromHex(pBg);
                     cmd.param1 = heightIdx;
                     cmd.param2 = rad;
+                    cmd.floatParam = (float)e->props.getInt("shadow", 0);
+                    cmd.elem = e;
                     renderQueue.push_back(cmd);
                 }
                 curY = y + pad;
@@ -7558,18 +9448,17 @@ namespace Render {
                     int cmw = mw - pad * 2;
                     if (cmw < 1) cmw = 1;
                     int cx = x + pad, cwToPass = cmw;
-                    if (currentAlign == "center") {
+                    if (c->type != HTP::EType::BLOCK && c->type != HTP::EType::ROW) {
                         int ew = estW(c, cmw);
                         if (ew < cmw) {
-                            cx += (cmw - ew) / 2;
-                            cwToPass = ew;
-                        }
-                    }
-                    else if (currentAlign == "right") {
-                        int ew = estW(c, cmw);
-                        if (ew < cmw) {
-                            cx += (cmw - ew);
-                            cwToPass = ew;
+                            if (currentAlign == "center") {
+                                cx += (cmw - ew) / 2;
+                                cwToPass = ew;
+                            }
+                            else if (currentAlign == "right") {
+                                cx += (cmw - ew);
+                                cwToPass = ew;
+                            }
                         }
                     }
                     draw(refDC, c, cx, curY, cwToPass, currentAlign);
@@ -7583,52 +9472,83 @@ namespace Render {
                 break;
             }
             case HTP::EType::BLOCK: {
-                int pad = e->props.getInt("padding", 10), mar = e->props.getInt("margin", 5), rad = e->props.getInt("border-radius", 6), z = e->props.getInt("z-index", 0);
+                int pad = e->props.getInt("padding", 10), mar = e->props.getInt("margin", 5);
+                int rad = e->props.getInt("border-radius", 0);
+                int z = e->props.getInt("z-index", 0);
+                int bw = e->props.getInt("border-width", 0);
+                int targetW = e->props.getDimension("width", mw - mar * 2, 0);
+                int blockW = (targetW > 0) ? targetW : (mw - mar * 2);
+                if (blockW > mw - mar * 2) blockW = mw - mar * 2;
+                int blockX = x + mar;
+                if (currentAlign == "center" && blockW < (mw - mar * 2)) {
+                    blockX = x + mar + (mw - mar * 2 - blockW) / 2;
+                }
+                else if (currentAlign == "right" && blockW < (mw - mar * 2)) {
+                    blockX = x + mw - mar - blockW;
+                }
                 const char* pBg = getRefPtr(e->props, "background");
+                const char* pGrad = getRefPtr(e->props, "gradient");
+                bool hasBg = (pBg[0] != '\0' || pGrad[0] != '\0' || bw > 0);
                 int heightIdx = (int)blockHeights.size();
                 blockHeights.push_back(0);
                 int startY = y + mar;
                 size_t blkCmdIdx = (size_t)-1;
-                if (pBg[0] != '\0') {
+                if (hasBg) {
                     blkCmdIdx = renderQueue.size();
                     RenderCmd cmd;
                     cmd.type = CMD_ROUND_RECT;
                     cmd.zIndex = z;
                     cmd.top = startY;
                     cmd.bottom = startY;
-                    cmd.x = x + mar;
+                    cmd.x = blockX;
                     cmd.y = startY;
-                    cmd.w = mw - mar * 2;
-                    cmd.col1 = HTP::Color::fromHex(pBg);
+                    cmd.w = blockW;
+                    cmd.col1 = (pBg[0] != '\0') ? HTP::Color::fromHex(pBg) : HTP::Color{ 0, 0, 0, 0 };
                     cmd.param1 = heightIdx;
                     cmd.param2 = rad;
+                    cmd.floatParam = (float)e->props.getInt("shadow", 0);
+                    cmd.elem = e;
                     renderQueue.push_back(cmd);
                 }
-                curY = startY + pad;
+                curY = startY + pad + bw;
+                int innerW = blockW - (pad + bw) * 2;
+                if (innerW < 1) innerW = 1;
                 for (auto& c : e->children) {
-                    int cmw = mw - (mar + pad) * 2;
-                    if (cmw < 1) cmw = 1;
-                    int cx = x + mar + pad, cwToPass = cmw;
+                    int cx = blockX + pad + bw, cwToPass = innerW;
                     if (currentAlign == "center") {
-                        int ew = estW(c, cmw);
-                        if (ew < cmw) {
-                            cx += (cmw - ew) / 2; cwToPass = ew;
+                        int ew = estW(c, innerW);
+                        if (ew < innerW) {
+                            cx += (innerW - ew) / 2; cwToPass = ew;
                         }
                     }
                     else if (currentAlign == "right") {
-                        int ew = estW(c, cmw);
-                        if (ew < cmw) {
-                            cx += (cmw - ew);
-                            cwToPass = ew;
+                        int ew = estW(c, innerW);
+                        if (ew < innerW) {
+                            cx += (innerW - ew); cwToPass = ew;
                         }
                     }
                     draw(refDC, c, cx, curY, cwToPass, currentAlign);
                 }
-                blockHeights[heightIdx] = (curY - startY) + pad;
+                blockHeights[heightIdx] = (curY - startY) + pad + bw;
                 if (blkCmdIdx != (size_t)-1) {
                     renderQueue[blkCmdIdx].bottom = startY + blockHeights[heightIdx];
                 }
-                registerHit(e, x + mar, startY, mw - mar * 2, blockHeights[heightIdx], z);
+                registerHit(e, blockX, startY, blockW, blockHeights[heightIdx], z);
+                const char* checkBlockId = e->props.get("id");
+                if (pH && (e->props.hover.size() > 0 || e->props.active.size() > 0 || (checkBlockId && checkBlockId[0] != '\0'))) {
+                    const char* curBlockId = e->props.get("id");
+                    if (!curBlockId || !curBlockId[0]) {
+                        static int s_blkGen = 5000;
+                        LumeString bId = "_blk_" + lume_to_string(s_blkGen++);
+                        e->props.set("id", bId);
+                        curBlockId = e->props.get("id");
+                    }
+                    Hit h;
+                    h.r = { x + mar, startY, x + mar + (mw - mar * 2), startY + blockHeights[heightIdx] };
+                    h.elemId = curBlockId;
+                    h.zIndex = z;
+                    pH->push_back(h);
+                }
                 curY += pad + mar;
                 break;
             }
@@ -7659,6 +9579,7 @@ namespace Render {
                 int drawY = y + offset_y;
                 int th = 0;
                 UINT dtFormat = DT_WORDBREAK;
+                dtFormat |= DT_EDITCONTROL;
                 if (currentAlign == "center") dtFormat |= DT_CENTER;
                 else if (currentAlign == "right") dtFormat |= DT_RIGHT;
                 uint64_t mKey = hashText(pCt, mw, f);
@@ -7680,6 +9601,7 @@ namespace Render {
                 cmd.zIndex = z;
                 cmd.top = drawY; cmd.bottom = textBottom;
                 cmd.x = x; cmd.y = drawY; cmd.w = mw; cmd.h = th;
+                cmd.fontSize = sz;
                 cmd.col1 = col;
                 cmd.font = f;
                 cmd.text = pCt;
@@ -7687,6 +9609,7 @@ namespace Render {
                 cmd.param2 = (pGrad[0] != '\0') ? 1 : 0;
                 if (cmd.param2) cmd.col2 = HTP::Color::fromHex(pGrad);
                 cmd.floatParam = shimmer;
+                cmd.elem = e;
                 renderQueue.push_back(cmd);
                 registerHit(e, x, drawY, mw, th, z);
                 curY = y + ((pGrad[0] == '\0') ? th : sz) + 4;
@@ -7696,37 +9619,50 @@ namespace Render {
                 const char* pCt = getRefPtr(e->props, "content");
                 if (pCt[0] == '\0') pCt = "[link]";
                 int sz = e->props.getInt("size", 16);
-                auto col = e->props.getColor("color", { 10, 189, 227 });
+                auto col = e->props.getColor("color", {10, 189, 227});
                 int z = e->props.getInt("z-index", 0);
                 HFONT f = FontCache::get(sz);
-                SIZE ts = { 0, 0 };
-                uint64_t mKey = hashText(pCt, 0, f);
-                SIZE* tIt = get_ts(mKey);
-                if (tIt) ts = *tIt;
+                int th = 0;
+                uint64_t mKey = hashText(pCt, mw, f);
+                int* tIt = get_th(mKey);
+                if (tIt) {
+                    th = *tIt;
+                }
                 else {
                     auto of = SelectObject(refDC, f);
-                    GetTextExtentPoint32U(refDC, pCt, lstrlenA(pCt), &ts);
+                    RECT rcCalc = { x, 0, x + mw, 10000 };
+                    DrawTextU(refDC, pCt, -1, &rcCalc, DT_WORDBREAK | DT_CALCRECT);
+                    th = rcCalc.bottom - rcCalc.top;
                     SelectObject(refDC, of);
-                    set_ts(mKey, ts);
+                    set_th(mKey, th);
                 }
                 int drawY = y;
                 LumeString url = resolveUrl(getRefPtr(e->props, "url"), g_curUrl);
                 RenderCmd cmd;
                 cmd.type = CMD_LINK;
                 cmd.zIndex = z;
-                cmd.top = drawY; cmd.bottom = drawY + ts.cy + 4;
-                cmd.x = x; cmd.y = drawY; cmd.w = ts.cx; cmd.h = ts.cy;
+                cmd.top = drawY;
+                cmd.bottom = drawY + th + 6;
+                cmd.x = x;
+                cmd.y = drawY;
+                cmd.w = mw;
+                cmd.h = th;
+                cmd.fontSize = sz;
                 cmd.font = f;
                 cmd.col1 = col;
                 cmd.text = pCt;
+                cmd.param1 = DT_WORDBREAK;
                 renderQueue.push_back(cmd);
                 if (pH) {
-                    Hit h; h.r = { x, drawY, x + ts.cx, drawY + ts.cy };
+                    Hit h;
+                    h.r = { x, drawY, x + mw, drawY + th };
                     h.url = url;
+                    h.targetElem = e.get();
+                    h.isExternal = e->props.getBool("external", false);
                     h.zIndex = z;
                     pH->push_back(h);
                 }
-                curY = y + ts.cy + 4;
+                curY = y + th + 6;
                 break;
             }
             case HTP::EType::BUTTON: {
@@ -7735,24 +9671,37 @@ namespace Render {
                 int by = y;
                 const char* pId = getRefPtr(e->props, "id"), * pCt = getRefPtr(e->props, "content");
                 if (pCt[0] == '\0') pCt = "Button";
-                const char* pAct = getRefPtr(e->props, "action"), * pUrl = getRefPtr(e->props, "url");
-                LumeString url = (pUrl[0] == '\0') ? pAct : pUrl;
+                const char* pAct = getRefPtr(e->props, "action");
+                const char* pOnClick = getRefPtr(e->props, "on_click");
+                const char* pUrl = getRefPtr(e->props, "url");
+                LumeString finalAction = (pOnClick[0] != '\0') ? pOnClick : pAct;
+                LumeString url = (pUrl[0] == '\0' && (pAct[0] != '\0' && finalAction.find(':') == LumeString::npos)) ? pAct : pUrl;
                 if (!url.empty()) url = resolveUrl(url, g_curUrl);
                 int sz = e->props.getInt("size", 14), rad = e->props.getInt("border-radius", 6), z = e->props.getInt("z-index", 0);
-                auto bg = e->props.getColor("background", {233, 69, 96}), col = e->props.getColor("color", {255, 255, 255});
+                auto bg = e->props.getColor("background", {233, 69, 96});
+                auto col = e->props.getColor("color", {255, 255, 255});
+                int offset_y = e->props.getInt("offset-y", 0);
+                by += offset_y;
                 RenderCmd cmd;
                 cmd.type = CMD_BUTTON;
                 cmd.zIndex = z;
                 cmd.top = by; cmd.bottom = by + bh + 8;
                 cmd.x = x; cmd.y = by; cmd.w = bw; cmd.h = bh;
+                cmd.fontSize = sz;
                 cmd.col1 = bg; cmd.col2 = col;
                 cmd.param1 = rad;
+                cmd.floatParam = (float)e->props.getInt("shadow", 0);
                 cmd.font = FontCache::get(sz, true);
                 cmd.text = pCt;
+                cmd.elem = e;
                 renderQueue.push_back(cmd);
                 if (pH) {
                     Hit h; h.r = {x, by, x + bw, by + bh};
-                    h.url = url; h.action = pAct; h.elemId = pId;
+                    h.url = url;
+                    h.action = finalAction;
+                    h.elemId = e->props.get("id");
+                    h.targetElem = e.get();
+                    h.isExternal = e->props.getBool("external", false);
                     h.isBtn = true; h.zIndex = z;
                     pH->push_back(h);
                 }
@@ -7777,7 +9726,8 @@ namespace Render {
                 RenderCmd cmd;
                 cmd.type = CMD_INPUT;
                 cmd.zIndex = z;
-                cmd.top = iy; cmd.bottom = iy + ih + 8;
+                cmd.top = iy;
+                cmd.bottom = iy + ih + 8;
                 cmd.x = x;
                 cmd.y = iy;
                 cmd.w = iw;
@@ -7793,26 +9743,6 @@ namespace Render {
                 curY = y + ih + 8;
                 break;
             }
-            case HTP::EType::CANVAS: {
-                int ch = e->props.getInt("height", 200);
-                int cy = y;
-                int cw = e->props.getDimension("width", mw, 400);
-                int z = e->props.getInt("z-index", 0);
-                const char* pId = getRefPtr(e->props, "id");
-                LumeString id = (pId[0] == '\0') ? ("cv_" + lume_to_string(y)) : pId;
-                auto bdr = e->props.getColor("border-color", {80, 80, 100});
-                auto cb = Canvas::get(id, refDC, cw, ch);
-                RenderCmd cmd;
-                cmd.type = CMD_CANVAS;
-                cmd.zIndex = z;
-                cmd.top = cy; cmd.bottom = cy + ch + 8;
-                cmd.x = x; cmd.y = cy; cmd.w = cw; cmd.h = ch;
-                cmd.col1 = bdr;
-                cmd.cb = cb;
-                renderQueue.push_back(cmd);
-                curY = y + ch + 8;
-                break;
-            }
             case HTP::EType::GL_CANVAS: {
                 int ch = e->props.getInt("height", 200);
                 int cw = e->props.getDimension("width", mw, 400);
@@ -7825,12 +9755,16 @@ namespace Render {
                 cmd.type = CMD_GL_CANVAS;
                 cmd.zIndex = z;
                 cmd.top = cy; cmd.bottom = cy + ch + 8;
-                cmd.x = x; cmd.y = cy; cmd.w = cw; cmd.h = ch;
+                cmd.x = x;
+                cmd.y = cy;
+                cmd.w = cw;
+                cmd.h = ch;
                 cmd.col1 = bdr;
+                cmd.text = id;
                 renderQueue.push_back(cmd);
-                glCanvases.push_back({ id, x, cy, cw, ch });
+                glCanvases.push_back({id, x, cy, cw, ch});
                 if (pH) {
-                    Hit h; h.r = { x, cy, x + cw, cy + ch };
+                    Hit h; h.r = {x, cy, x + cw, cy + ch};
                     h.isGLCanvas = true; h.canvasId = id;
                     h.canvasW = cw; h.canvasH = ch; h.zIndex = z;
                     h.autoCapture = autoCapture;
@@ -7846,8 +9780,11 @@ namespace Render {
                 RenderCmd cmd;
                 cmd.type = CMD_DIVIDER;
                 cmd.zIndex = z;
-                cmd.top = drawY; cmd.bottom = drawY + t + m * 2;
-                cmd.x = x; cmd.y = drawY; cmd.w = mw;
+                cmd.top = drawY;
+                cmd.bottom = drawY + t + m * 2;
+                cmd.x = x;
+                cmd.y = drawY;
+                cmd.w = mw;
                 cmd.param1 = t;
                 cmd.col1 = col;
                 renderQueue.push_back(cmd);
@@ -7903,7 +9840,7 @@ namespace Render {
                         double r = MathParser::evaluate(polar, (double)t);
                         int px = centerX + (int)(r * ::cos((double)t));
                         int py = centerY - (int)(r * ::sin((double)t));
-                        cmd.points.push_back({ px, py });
+                        cmd.points.push_back({px, py});
                     }
                 }
                 else if (paramX[0] != '\0' && paramY[0] != '\0') {
@@ -7981,7 +9918,7 @@ namespace Render {
                 if (tIt) th = *tIt;
                 else {
                     auto of = SelectObject(refDC, f);
-                    RECT rcCalc = { x, 0, x + mw, 200 };
+                    RECT rcCalc = {x, 0, x + mw, 200};
                     DrawTextU(refDC, pCt, -1, &rcCalc, DT_WORDBREAK | DT_CALCRECT);
                     th = rcCalc.bottom - rcCalc.top;
                     SelectObject(refDC, of);
@@ -8044,7 +9981,7 @@ namespace Render {
                         double r = MathParser::evaluate(polar, (double)t);
                         int px = cx + (int)(r * ::cos((double)t));
                         int py = cy - (int)(r * ::sin((double)t));
-                        cmd.points.push_back({ px, py });
+                        cmd.points.push_back({px, py});
                     }
                 }
                 else if (sides >= 3) {
@@ -8054,7 +9991,7 @@ namespace Render {
                         float a = (float)i * stepAngle + rot;
                         int px = cx + (int)(::cos((double)a) * (double)radius);
                         int py = cy + (int)(::sin((double)a) * (double)radius);
-                        cmd.points.push_back({ px, py });
+                        cmd.points.push_back({px, py});
                     }
                 }
                 renderQueue.push_back(static_cast<RenderCmd&&>(cmd));
@@ -8086,7 +10023,7 @@ namespace Render {
                 cmd.text = id;
                 renderQueue.push_back(cmd);
                 if (pH) {
-                    Hit h; h.r = { sl.x, sl.y, sl.x + sw, sl.y + sh };
+                    Hit h; h.r = {sl.x, sl.y, sl.x + sw, sl.y + sh};
                     h.elemId = id; h.action = "slider"; h.zIndex = z;
                     pH->push_back(h);
                 }
@@ -8108,11 +10045,11 @@ namespace Render {
                 cmd.top = y + mar; cmd.bottom = y + mar + th + mar;
                 cmd.x = x; cmd.y = y + mar; cmd.w = tw; cmd.h = th;
                 cmd.col1 = e->props.getColor("color", {16, 185, 129});
-                cmd.col2 = e->props.getColor("bg", { 39, 39, 42 });
+                cmd.col2 = e->props.getColor("bg", {39, 39, 42});
                 cmd.text = id;
                 renderQueue.push_back(cmd);
                 if (pH) {
-                    Hit h; h.r = { x, y + mar, x + tw, y + mar + th };
+                    Hit h; h.r = {x, y + mar, x + tw, y + mar + th};
                     h.elemId = id; h.action = "toggle"; h.zIndex = z;
                     pH->push_back(h);
                 }
@@ -8122,7 +10059,7 @@ namespace Render {
             case HTP::EType::PARTICLES: {
                 hasParticles = true;
                 int pw = mw;
-                int ph = e->props.getInt("height", 150);
+                int ph = e->props.getInt("height", 180);
                 int z = e->props.getInt("z-index", 0);
                 const char* pId = getRefPtr(e->props, "id");
                 LumeString id = (pId[0] != '\0') ? pId : ("parts_" + lume_to_string(y));
@@ -8131,11 +10068,7 @@ namespace Render {
                 cmd.zIndex = z;
                 cmd.top = y; cmd.bottom = y + ph;
                 cmd.x = x; cmd.y = y; cmd.w = pw; cmd.h = ph;
-                cmd.col1 = e->props.getColor("color", {0, 255, 200});
-                cmd.text = e->props.get("type", "fireflies");
-                cmd.param1 = e->props.getInt("count", 50);
-                cmd.floatParam = (float)e->props.getInt("speed", 100) * 0.01f;
-                cmd.cb = nullptr;
+                cmd.elem = e;
                 renderQueue.push_back(cmd);
                 curY = y + ph;
                 break;
@@ -8148,7 +10081,7 @@ namespace Render {
                 const char* pSrc = getRefPtr(e->props, "src");
                 const char* pAlt = getRefPtr(e->props, "alt");
                 if (pAlt[0] == '\0') pAlt = "[image]";
-                auto bdr = e->props.getColor("border-color", { 80, 80, 100 });
+                auto bdr = e->props.getColor("border-color", {80, 80, 100});
                 auto imgSp = (pSrc[0] != '\0') ? ImageCache::get(resolveUrl(pSrc, g_curUrl)) : nullptr;
                 RenderCmd cmd;
                 cmd.type = CMD_IMAGE;
@@ -8158,9 +10091,107 @@ namespace Render {
                 cmd.col1 = bdr;
                 cmd.img = imgSp;
                 cmd.text = pAlt;
+                cmd.elem = e;
                 renderQueue.push_back(cmd);
                 registerHit(e, x, drawY, iw, ih, z);
                 curY = y + ih + 8;
+                break;
+            }
+            case HTP::EType::SHADER: {
+                hasParticles = true;
+                bool isFixed = e->props.getBool("fixed", false);
+                int sw = isFixed ? mw : e->props.getDimension("width", mw, mw);
+                int sh = isFixed ? 600 : e->props.getDimension("height", 600, 200);
+                int mar = isFixed ? 0 : e->props.getInt("margin", 0);
+                int rad = isFixed ? 0 : e->props.getInt("border-radius", 0);
+                int z = isFixed ? e->props.getInt("z-index", -1) : e->props.getInt("z-index", 0);
+                bool floating = isFixed ? true : e->props.getBool("floating", false);
+                int offX = e->props.getInt("offset-x", 0);
+                int offY = e->props.getInt("offset-y", 0);
+                int drawX = isFixed ? 0 : (x + offX);
+                int drawY = isFixed ? 0 : (y + mar + offY);
+                float opacity = (float)e->props.getInt("opacity", 100) * 0.01f;
+                const char* opStr = e->props.get("opacity", nullptr);
+                if (opStr && opStr[0] == '0' && opStr[1] == '.') {
+                    opacity = (float)MathParser::evaluate(opStr, 0.0);
+                }
+                RenderCmd cmd;
+                cmd.type = CMD_SHADER;
+                cmd.zIndex = z;
+                cmd.top = drawY;
+                cmd.bottom = drawY + sh + mar;
+                cmd.x = drawX;
+                cmd.y = drawY;
+                cmd.w = sw;
+                cmd.h = sh;
+                cmd.param1 = rad;
+                cmd.floatParam = opacity;
+                cmd.elem = e;
+                renderQueue.push_back(cmd);
+                if (!floating) {
+                    curY = drawY + sh + mar;
+                }
+                break;
+            }
+            case HTP::EType::ICON: {
+                int isz = e->props.getInt("size", 18);
+                const char* dStr = getRefPtr(e->props, "d");
+                if (dStr[0] == '\0') dStr = getRefPtr(e->props, "svg");
+                LumeString finalD = dStr;
+                size_t dPos = finalD.find("d=\"");
+                if (dPos == LumeString::npos) dPos = finalD.find("d='");
+                if (dPos != LumeString::npos) {
+                    dPos += 3;
+                    size_t dEnd = finalD.find(finalD[dPos - 1], dPos);
+                    if (dEnd != LumeString::npos) {
+                        finalD = finalD.substr(dPos, dEnd - dPos);
+                    }
+                }
+                RenderCmd cmd;
+                cmd.type = CMD_ICON;
+                cmd.x = x; cmd.y = y; cmd.w = isz; cmd.h = isz;
+                cmd.col1 = e->props.getColor("color", { 255, 255, 255 });
+                cmd.text = finalD;
+                cmd.elem = e;
+                renderQueue.push_back(cmd);
+                curY = y + isz;
+                break;
+            }
+            case HTP::EType::UNKNOWN: {
+                auto it = Plugins::g_customTags.find(e->tag);
+                if (it != Plugins::g_customTags.end()) {
+                    int z = e->props.getInt("z-index", 0);
+                    int eh = estH(e);
+                    int ew = estW(e, mw);
+                    int drawY = y;
+                    if (it->second.render) {
+                        RenderCmd cmd;
+                        cmd.type = CMD_CUSTOM_TAG;
+                        cmd.zIndex = z;
+                        cmd.top = drawY;
+                        cmd.bottom = drawY + eh;
+                        cmd.x = x; cmd.y = drawY; cmd.w = ew; cmd.h = eh;
+                        cmd.elem = e;
+                        cmd.customHandler = it->second;
+                        renderQueue.push_back(cmd);
+                    }
+                    if (pH && it->second.on_click) {
+                        Hit h; h.r = { x, drawY, x + ew, drawY + eh };
+                        h.elemId = e->tag;
+                        h.customData = e.get();
+                        h.canvasId = (const char*)e.get();
+                        h.zIndex = z;
+                        pH->push_back(h);
+                    }
+                    curY = y + eh;
+                }
+                else {
+                    int cy = y;
+                    for (auto& c : e->children) {
+                        draw(refDC, c, x, cy, mw, currentAlign);
+                        cy = curY;
+                    }
+                }
                 break;
             }
             default:
@@ -8193,7 +10224,7 @@ namespace Render {
                     HFONT of = (HFONT)SelectObject(dc, cmd.font);
                     SetTextColor(dc, cmd.col1.cr());
                     SetBkMode(dc, TRANSPARENT);
-                    RECT rcDraw = { cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h };
+                    RECT rcDraw = {cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h};
                     DrawTextU(dc, cmd.text.c_str(), -1, &rcDraw, (UINT)cmd.param1);
                     SelectObject(dc, of);
                 }
@@ -8203,7 +10234,7 @@ namespace Render {
                 HFONT of = (HFONT)SelectObject(dc, cmd.font);
                 SetTextColor(dc, cmd.col1.cr());
                 SetBkMode(dc, TRANSPARENT);
-                RECT rc = { cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h };
+                RECT rc = {cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h};
                 DrawTextU(dc, cmd.text.c_str(), -1, &rc, 0);
                 HPEN p = CreatePen(PS_SOLID, 1, cmd.col1.cr());
                 HPEN op = (HPEN)SelectObject(dc, p);
@@ -8261,10 +10292,10 @@ namespace Render {
                         int s = lume_max(lineStartIdx, lume_min(inp.cursor, inp.selStart));
                         int e = lume_max(lineStartIdx, lume_min(lineStartIdx + len, lume_max(inp.cursor, inp.selStart)));
                         if (s < e) {
-                            SIZE pre = { 0, 0 }, sel = { 0, 0 };
+                            SIZE pre = {0, 0}, sel = {0, 0};
                             GetTextExtentPoint32U(dc, str, s - lineStartIdx, &pre);
                             GetTextExtentPoint32U(dc, str + (s - lineStartIdx), e - s, &sel);
-                            RECT sr = { drawX + pre.cx, drawY + ly, drawX + pre.cx + sel.cx, drawY + ly + fontH };
+                            RECT sr = {drawX + pre.cx, drawY + ly, drawX + pre.cx + sel.cx, drawY + ly + fontH};
                             HBRUSH selBr = CreateSolidBrush(RGB(0, 120, 215));
                             FillRect(dc, &sr, selBr);
                             DeleteObject(selBr);
@@ -8273,7 +10304,7 @@ namespace Render {
                     RECT rc = {drawX, drawY + ly, cmd.x + cmd.w, drawY + ly + fontH};
                     DrawTextU(dc, str, len, &rc, DT_SINGLELINE | DT_NOCLIP);
                     if (foc && inp.cursor >= lineStartIdx && inp.cursor <= lineStartIdx + len) {
-                        SIZE pre = { 0, 0 };
+                        SIZE pre = {0, 0};
                         GetTextExtentPoint32U(dc, str, inp.cursor - lineStartIdx, &pre);
                         HPEN cpen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
                         auto ocp = SelectObject(dc, cpen);
@@ -8302,19 +10333,6 @@ namespace Render {
                 RestoreDC(dc, save);
                 break;
             }
-            case CMD_CANVAS: {
-                HPEN p = CreatePen(PS_SOLID, 1, cmd.col1.cr());
-                auto op = SelectObject(dc, p);
-                auto ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                Rectangle(dc, cmd.x - 1, cmd.y - 1, cmd.x + cmd.w + 1, cmd.y + cmd.h + 1);
-                SelectObject(dc, ob);
-                SelectObject(dc, op);
-                DeleteObject(p);
-                if (cmd.cb && cmd.cb->dc) {
-                    BitBlt(dc, cmd.x, cmd.y, cmd.w, cmd.h, cmd.cb->dc, 0, 0, SRCCOPY);
-                }
-                break;
-            }
             case CMD_GL_CANVAS: {
                 HPEN p = CreatePen(PS_SOLID, 1, cmd.col1.cr());
                 auto op = SelectObject(dc, p);
@@ -8323,15 +10341,15 @@ namespace Render {
                 SelectObject(dc, ob);
                 SelectObject(dc, op);
                 DeleteObject(p);
-                if (!g_opt_gpu || !GLLoader::available()) {
+                if (!GLLoader::available()) {
                     HBRUSH fb = CreateSolidBrush(RGB(40, 40, 60));
-                    RECT fr = { cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h };
+                    RECT fr = {cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h};
                     FillRect(dc, &fr, fb);
                     DeleteObject(fb);
                     auto of = SelectObject(dc, FontCache::get(14));
                     SetTextColor(dc, RGB(150, 150, 170));
                     SetBkMode(dc, TRANSPARENT);
-                    RECT rc = { cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h };
+                    RECT rc = {cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h};
                     DrawTextU(dc, "GPU Disabled", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(dc, of);
                 }
@@ -8390,7 +10408,7 @@ namespace Render {
                 auto of2 = SelectObject(dc, cmd.font);
                 SetTextColor(dc, cmd.col1.cr());
                 SetBkMode(dc, TRANSPARENT);
-                RECT rcDraw = { cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h };
+                RECT rcDraw = {cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h};
                 DrawTextU(dc, cmd.text.c_str(), -1, &rcDraw, DT_WORDBREAK);
                 SelectObject(dc, of2);
                 break;
@@ -8460,7 +10478,6 @@ namespace Render {
                 break;
             }
             case CMD_PARTICLES: {
-                ParticleFX::updateAndDraw(dc, cmd.text, cmd.text, cmd.x, cmd.y, cmd.w, cmd.h, cmd.param1, cmd.col1, cmd.floatParam);
                 break;
             }
             case CMD_IMAGE: {
@@ -8488,7 +10505,7 @@ namespace Render {
                     auto of = SelectObject(dc, FontCache::get(12));
                     SetTextColor(dc, RGB(150, 150, 170));
                     SetBkMode(dc, TRANSPARENT);
-                    RECT rc = { cmd.x + 4, cmd.y + 4, cmd.x + cmd.w - 4, cmd.y + cmd.h - 4 };
+                    RECT rc = {cmd.x + 4, cmd.y + 4, cmd.x + cmd.w - 4, cmd.y + cmd.h - 4};
                     DrawTextU(dc, cmd.text.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(dc, of);
                 }
@@ -8601,6 +10618,12 @@ namespace Render {
         int getScroll() const {
             return scrollY;
         }
+        static inline bool compareRenderCmds(const RenderCmd& a, const RenderCmd& b) {
+            return a.zIndex < b.zIndex;
+        }
+        static inline bool compareHits(const Hit& a, const Hit& b) {
+            return a.zIndex > b.zIndex;
+        }
         void updateLayout(HDC tdc, int w, HTP::Doc& doc) {
             if (w != lastW) {
                 clear_th();
@@ -8614,32 +10637,462 @@ namespace Render {
             pH = &docHits;
             renderQueue.clear(); blockHeights.clear();
             draw(tdc, doc.root, 10, 10, w - 20, "left");
-            LumeStableSort(renderQueue.begin(), renderQueue.end(), [](const RenderCmd& a, const RenderCmd& b) {
-                return a.zIndex < b.zIndex;
-            });
-            LumeStableSort(docHits.begin(), docHits.end(), [](const Hit& a, const Hit& b) {
-                return a.zIndex > b.zIndex;
-            });
+            LumeStableSort(renderQueue.begin(), renderQueue.end(), compareRenderCmds);
+            LumeStableSort(docHits.begin(), docHits.end(), compareHits);
         }
-        void drawToScreen(HDC targetDC, int w, int h) {
-            HBRUSH bgBrush = CreateSolidBrush(::g_doc.bg.cr());
-            RECT r = {0, 0, w, h};
-            FillRect(targetDC, &r, bgBrush);
-            DeleteObject(bgBrush);
-            POINT originalOrg;
-            SetViewportOrgEx(targetDC, 0, 0, &originalOrg);
-            this->docDC = targetDC;
+        void drawToScreen(HDC, int w, int h) {
+            if (w <= 0 || h <= 0) return;
+            glViewport(0, 0, w, h);
+            Mat4 ortho = {};
+            ortho.m[0] = 2.0f / (float)w;
+            ortho.m[5] = -2.0f / (float)h;
+            ortho.m[10] = -1.0f;
+            ortho.m[12] = -1.0f;
+            ortho.m[13] = 1.0f;
+            ortho.m[15] = 1.0f;
+            if (g_fullscreenCanvas) {
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                auto v = GLCanvas::find(g_fullscreenCanvasId);
+                if (v && v->valid) {
+                    UIRendererGL::drawTexturedQuad(v->colorTex, 0.0f, 0.0f, (float)w, (float)h, ortho, true);
+                }
+                return;
+            }
+            glClearColor(::g_doc.bg.r / 255.0f, ::g_doc.bg.g / 255.0f, ::g_doc.bg.b / 255.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             for (auto& cmd : renderQueue) {
                 int currentScroll = scrollY;
                 if (cmd.zIndex != 0) currentScroll = scrollY - (scrollY * cmd.zIndex / 10);
-                int drawTop = cmd.top - currentScroll;
-                int drawBottom = cmd.bottom - currentScroll;
-                if (drawBottom < 0 || drawTop > h) continue;
-                SetViewportOrgEx(targetDC, 0, -currentScroll, NULL);
-                executeCmd(targetDC, cmd);
+                int yTop = cmd.top - currentScroll;
+                int yBot = cmd.bottom - currentScroll;
+                if (yBot < -200 || yTop > h + 200) continue;
+                int dy = cmd.y - currentScroll;
+                if (cmd.type == CMD_ROUND_RECT || cmd.type == CMD_BUTTON) {
+                    int actualH = (cmd.type == CMD_BUTTON) ? cmd.h : ((cmd.param1 >= 0 && cmd.param1 < (int)blockHeights.size()) ? blockHeights[cmd.param1] : cmd.h);
+                    float rad = (cmd.type == CMD_BUTTON) ? (float)cmd.param1 : (float)cmd.param2;
+                    LumeVector<UIRendererGL::Vertex> q;
+                    auto* ep = cmd.elem ? &cmd.elem->props : nullptr;
+                    float shX = ep ? (float)ep->getInt("shadow-x", 0) : 0.0f;
+                    float shY = ep ? (float)ep->getInt("shadow-y", 0) : 0.0f;
+                    float shBlur = ep ? (float)ep->getInt("shadow-blur", (int)cmd.floatParam) : cmd.floatParam;
+                    HTP::Color shCol = ep ? ep->getColor("shadow-color", {0, 0, 0, 160}) : HTP::Color{ 0, 0, 0, 160 };
+                    if (shBlur == 0.0f && (shX != 0.0f || shY != 0.0f)) {
+                        UIRendererGL::addHardShadow(q, (float)cmd.x, (float)dy, (float)cmd.w, (float)actualH, rad, shX, shY,
+                            shCol.r / 255.0f, shCol.g / 255.0f, shCol.b / 255.0f, shCol.a / 255.0f);
+                    }
+                    else if (shBlur > 0.0f) {
+                        float offY = (shY != 0.0f) ? shY : (shBlur * 0.35f);
+                        UIRendererGL::addShadow(q, (float)cmd.x + shX, (float)dy, (float)cmd.w, (float)actualH, rad, shBlur, offY, shCol.a / 255.0f);
+                    }
+                    const char* gradStr = ep ? ep->get("gradient", "") : "";
+                    if (gradStr && gradStr[0]) {
+                        LumeString gs = gradStr;
+                        size_t comma = gs.find(',');
+                        if (comma != LumeString::npos) {
+                            HTP::Color gc1 = HTP::Color::fromHex(gs.substr(0, comma).c_str());
+                            HTP::Color gc2 = HTP::Color::fromHex(gs.substr(comma + 1).c_str());
+                            bool isVert = ep ? (ep->get("gradient-dir") == "vertical") : false;
+                            UIRendererGL::addGradientRect(q, (float)cmd.x, (float)dy, (float)cmd.w, (float)actualH, rad, gc1, gc2, isVert);
+                        }
+                    }
+                    else {
+                        float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f, a = cmd.col1.a / 255.0f;
+                        UIRendererGL::addRoundedRect(q, (float)cmd.x, (float)dy, (float)cmd.w, (float)actualH, rad, r, g, b, a);
+                    }
+                    float bw = ep ? (float)ep->getInt("border-width", 0) : 0.0f;
+                    float btw = ep ? (float)ep->getInt("border-top-width", (int)bw) : bw;
+                    float bbw = ep ? (float)ep->getInt("border-bottom-width", (int)bw) : bw;
+                    float blw = ep ? (float)ep->getInt("border-left-width", (int)bw) : bw;
+                    float brw = ep ? (float)ep->getInt("border-right-width", (int)bw) : bw;
+                    const char* bStyle = ep ? ep->get("border-style", "") : "";
+                    HTP::Color defBorder = ep ? ep->getColor("border-color", { 255, 255, 255, 255 }) : HTP::Color{ 255, 255, 255, 255 };
+                    HTP::Color cTop = defBorder, cBottom = defBorder, cLeft = defBorder, cRight = defBorder;
+                    if (fast_streq(bStyle, "outset")) {
+                        cTop = cLeft = HTP::Color::fromHex("#ffffff");
+                        cBottom = cRight = HTP::Color::fromHex("#404040");
+                    }
+                    else if (fast_streq(bStyle, "inset")) {
+                        cTop = cLeft = HTP::Color::fromHex("#404040");
+                        cBottom = cRight = HTP::Color::fromHex("#ffffff");
+                    }
+                    if (ep && ep->has("border-top-color")) cTop = ep->getColor("border-top-color");
+                    if (ep && ep->has("border-bottom-color")) cBottom = ep->getColor("border-bottom-color");
+                    if (ep && ep->has("border-left-color")) cLeft = ep->getColor("border-left-color");
+                    if (ep && ep->has("border-right-color")) cRight = ep->getColor("border-right-color");
+                    UIRendererGL::addBeveledBorders(q, (float)cmd.x, (float)dy, (float)cmd.w, (float)actualH, btw, bbw, blw, brw, cTop, cBottom, cLeft, cRight);
+                    UIRendererGL::drawQuads(q, ortho);
+                    if (cmd.type == CMD_BUTTON && !cmd.text.empty()) {
+                        float tr = cmd.col2.r / 255.0f, tg = cmd.col2.g / 255.0f, tb = cmd.col2.b / 255.0f;
+                        int textOffY = 2;
+                        int textOffX = 0;
+                        if (ep) {
+                            textOffY += ep->getInt("text-offset-y", 0);
+                            textOffX += ep->getInt("text-offset-x", 0);
+                            if (HTP::HTPStyle::g_activeElem == cmd.elem.get()) {
+                                textOffX += 1;
+                                textOffY += 1;
+                            }
+                        }
+                        const char* fontName = (ep && ep->has("font")) ? ep->get("font") : "Segoe UI";
+                        CoreText::renderUI(cmd.text.c_str(), cmd.x + textOffX, dy + textOffY, cmd.w, actualH, cmd.fontSize, fontName, tr, tg, tb, 1.0f, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
+                else if (cmd.type == CMD_INPUT) {
+                    bool foc = (Bindings::g_focusId == cmd.text);
+                    auto& inp = Bindings::g_inputs[cmd.text];
+                    float x0 = (float)cmd.x, y0 = (float)dy;
+                    float w0 = (float)cmd.w, h0 = (float)cmd.h;
+                    LumeVector<UIRendererGL::Vertex> q;
+                    float bgR = foc ? 0.20f : 0.14f, bgG = foc ? 0.20f : 0.14f, bgB = foc ? 0.28f : 0.20f;
+                    UIRendererGL::addRoundedRect(q, x0, y0, w0, h0, 6.0f, bgR, bgG, bgB, 1.0f);
+                    UIRendererGL::drawQuads(q, ortho);
+                    int curX = CoreText::measureText(inp.text.c_str(), inp.cursor, 14, "Segoe UI");
+                    int visibleW = (int)w0 - 24;
+                    if (foc) {
+                        if (curX - inp.scrollX > visibleW) inp.scrollX = curX - visibleW;
+                        if (curX - inp.scrollX < 0) inp.scrollX = curX;
+                    }
+                    else {
+                        inp.scrollX = 0;
+                    }
+                    int scissorX = (int)x0 + 4;
+                    int scissorY = h - ((int)y0 + (int)h0 - 4);
+                    int scissorW = (int)w0 - 8;
+                    int scissorH = (int)h0 - 8;
+                    if (scissorW > 0 && scissorH > 0) {
+                        glEnable(GL_SCISSOR_TEST);
+                        glScissor(scissorX, scissorY, scissorW, scissorH);
+                        LumeVector<UIRendererGL::Vertex> clipQuads;
+                        if (foc && inp.selStart != -1 && inp.selStart != inp.cursor) {
+                            int s = lume_min(inp.cursor, inp.selStart);
+                            int e = lume_max(inp.cursor, inp.selStart);
+                            float sx0 = x0 + 10 + (float)CoreText::measureText(inp.text.c_str(), s, 14, "Segoe UI") - (float)inp.scrollX;
+                            float sw0 = (float)CoreText::measureText(inp.text.c_str() + s, e - s, 14, "Segoe UI");
+                            UIRendererGL::addRoundedRect(clipQuads, sx0, y0 + 4, sw0, h0 - 8, 2.0f, 0.0f, 0.47f, 0.84f, 0.85f);
+                        }
+                        int blink = (int)(getHighResTime() * 2.5) % 2;
+                        if (foc && blink == 0) {
+                            float cx = x0 + 10 + (float)curX - (float)inp.scrollX;
+                            UIRendererGL::addRoundedRect(clipQuads, cx, y0 + 5, 2.0f, h0 - 10, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+                        }
+                        UIRendererGL::drawQuads(clipQuads, ortho);
+                        const char* showText = inp.text.empty() ? inp.placeholder.c_str() : inp.text.c_str();
+                        if (showText && showText[0]) {
+                            float ir = inp.text.empty() ? 0.5f : 0.9f;
+                            float ig = inp.text.empty() ? 0.5f : 0.9f;
+                            float ib = inp.text.empty() ? 0.55f : 0.95f;
+                            CoreText::renderUI(showText, (int)(x0 + 10 - inp.scrollX), (int)dy, 0, (int)cmd.h, 14, "Segoe UI", ir, ig, ib, 1.0f, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        }
+                        glDisable(GL_SCISSOR_TEST);
+                    }
+                }
+                else if (cmd.type == CMD_GL_CANVAS) {
+                    auto v = GLCanvas::ensure(cmd.text, cmd.w, cmd.h);
+                    if (v && v->valid) {
+                        v->x = cmd.x;
+                        v->y = dy;
+                        UIRendererGL::drawTexturedQuad(v->colorTex, (float)cmd.x, (float)dy, (float)(cmd.x + cmd.w), (float)(dy + cmd.h), ortho, true);
+                    }
+                }
+                else if (cmd.type == CMD_SLIDER) {
+                    auto& sl = Bindings::g_sliders[cmd.text];
+                    float norm = (sl.val - sl.minVal) / (sl.maxVal - sl.minVal);
+                    if (norm < 0.0f) norm = 0.0f; if (norm > 1.0f) norm = 1.0f;
+                    float trackH = 6.0f, trackY = (float)dy + (cmd.h - trackH) * 0.5f;
+                    LumeVector<UIRendererGL::Vertex> sq;
+                    UIRendererGL::addPill(sq, (float)cmd.x, trackY, (float)cmd.w, trackH, 0.18f, 0.18f, 0.24f, 1.0f);
+                    float fillW = (float)cmd.w * norm;
+                    float cr = cmd.col1.r / 255.0f, cg = cmd.col1.g / 255.0f, cb = cmd.col1.b / 255.0f;
+                    if (fillW > trackH) {
+                        UIRendererGL::addPill(sq, (float)cmd.x, trackY, fillW, trackH, cr, cg, cb, 1.0f);
+                    }
+                    float thX = (float)cmd.x + fillW, thY = (float)dy + cmd.h * 0.5f;
+                    UIRendererGL::addCircle(sq, thX, thY, 8.0f, cr, cg, cb, 1.0f);
+                    UIRendererGL::addCircle(sq, thX, thY, 5.5f, 1.0f, 1.0f, 1.0f, 1.0f);
+                    UIRendererGL::drawQuads(sq, ortho);
+                }
+                else if (cmd.type == CMD_TOGGLE) {
+                    bool state = Bindings::g_toggles[cmd.text];
+                    float tr = state ? (cmd.col1.r / 255.0f) : 0.18f;
+                    float tg = state ? (cmd.col1.g / 255.0f) : 0.18f;
+                    float tb = state ? (cmd.col1.b / 255.0f) : 0.24f;
+                    LumeVector<UIRendererGL::Vertex> tq;
+                    UIRendererGL::addPill(tq, (float)cmd.x, (float)dy, (float)cmd.w, (float)cmd.h, tr, tg, tb, 1.0f);
+                    float knobR = (cmd.h - 6) * 0.5f;
+                    float knobX = state ? ((float)cmd.x + cmd.w - knobR - 3.5f) : ((float)cmd.x + knobR + 3.5f);
+                    float knobY = (float)dy + cmd.h * 0.5f;
+                    UIRendererGL::addCircle(tq, knobX, knobY, knobR, 1.0f, 1.0f, 1.0f, 1.0f);
+                    UIRendererGL::drawQuads(tq, ortho);
+                }
+                else if (cmd.type == CMD_SHAPE && cmd.points.size() >= 3) {
+                    LumeVector<UIRendererGL::Vertex> shp;
+                    float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f, a = cmd.col1.a / 255.0f;
+                    float cx = (float)cmd.x + cmd.w * 0.5f;
+                    float cy = (float)dy + cmd.h * 0.5f;
+                    for (size_t p = 0; p < cmd.points.size(); ++p) {
+                        size_t next = (p + 1) % cmd.points.size();
+                        shp.push_back({cx, cy, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, r, g, b, a, 0.0f});
+                        shp.push_back({(float)cmd.points[p].x, (float)(cmd.points[p].y - currentScroll), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, r, g, b, a, 0.0f});
+                        shp.push_back({(float)cmd.points[next].x, (float)(cmd.points[next].y - currentScroll), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, r, g, b, a, 0.0f});
+                    }
+                    UIRendererGL::drawQuads(shp, ortho);
+                    if (cmd.param1 > 0) {
+                        LumeVector<UIRendererGL::Vertex> border;
+                        border.reserve(cmd.points.size() + 1);
+                        float brR = cmd.col2.r / 255.0f, brG = cmd.col2.g / 255.0f, brB = cmd.col2.b / 255.0f;
+                        for (size_t p = 0; p < cmd.points.size(); ++p) {
+                            border.push_back({(float)cmd.points[p].x, (float)(cmd.points[p].y - currentScroll), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, brR, brG, brB, 1.0f, 0.0f});
+                        }
+                        border.push_back({(float)cmd.points[0].x, (float)(cmd.points[0].y - currentScroll), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, brR, brG, brB, 1.0f, 0.0f});
+                        UIRendererGL::drawLines(border, ortho, (float)cmd.param1);
+                    }
+                }
+                else if (cmd.type == CMD_DIVIDER) {
+                    float x0 = (float)cmd.x;
+                    float y0 = (float)dy;
+                    float x1 = (float)(cmd.x + cmd.w);
+                    float y1 = (float)(dy + (cmd.param1 > 0 ? cmd.param1 : 1));
+                    LumeVector<UIRendererGL::Vertex> q;
+                    float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f;
+                    UIRendererGL::addRoundedRect(q, x0, y0, (float)cmd.w, (float)(cmd.param1 > 0 ? cmd.param1 : 1), 0.0f, r, g, b, 1.0f);
+                    UIRendererGL::drawQuads(q, ortho);
+                }
+                else if (cmd.type == CMD_TEXT || cmd.type == CMD_LINK || cmd.type == CMD_ITEM) {
+                    if (!cmd.text.empty()) {
+                        float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f, a = cmd.col1.a / 255.0f;
+                        bool hasGrad = (cmd.param2 != 0);
+                        bool isBold = cmd.elem ? cmd.elem->props.getBool("bold", false) : false;
+                        bool isItalic = cmd.elem ? cmd.elem->props.getBool("italic", false) : false;
+                        const char* fName = (cmd.elem && cmd.elem->props.has("font")) ? cmd.elem->props.get("font") : "Segoe UI";
+                        CoreText::renderUI(cmd.text.c_str(), cmd.x, dy, cmd.w, cmd.h, cmd.fontSize, fName, r, g, b, a, (UINT)cmd.param1, hasGrad, cmd.col2, isBold, isItalic);
+                    }
+                }
+                else if (cmd.type == CMD_IMAGE) {
+                    float x0 = (float)cmd.x, y0 = (float)dy;
+                    float x1 = x0 + (float)cmd.w, y1 = y0 + (float)cmd.h;
+                    LumeString srcUrl = cmd.elem ? cmd.elem->props.get("src") : "";
+                    GLuint tid = cmd.img ? getGLTextureForImage(srcUrl, cmd.img.get()) : 0;
+                    if (tid != 0) {
+                        glEnable(GL_BLEND);
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                        UIRendererGL::drawTexturedQuad(tid, x0, y0, x1, y1, ortho, false);
+                    }
+                    else {
+                        LumeVector<UIRendererGL::Vertex> q;
+                        UIRendererGL::addRoundedRect(q, x0, y0, (float)cmd.w, (float)cmd.h, 4.0f, 0.25f, 0.25f, 0.3f, 1.0f);
+                        UIRendererGL::drawQuads(q, ortho);
+                        CoreText::renderUI("Loading...", (int)x0, (int)y0, cmd.w, cmd.h, 12, "Segoe UI", 0.7f, 0.7f, 0.8f, 1.0f, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                    if (cmd.elem && cmd.elem->props.getInt("border-width", 0) > 0) {
+                        float bw = (float)cmd.elem->props.getInt("border-width", 1);
+                        HTP::Color bc = cmd.elem->props.getColor("border-color", { 0,0,0,255 });
+                        LumeVector<UIRendererGL::Vertex> bq;
+                        UIRendererGL::addBeveledBorders(bq, x0, y0, (float)cmd.w, (float)cmd.h, bw, bw, bw, bw, bc, bc, bc, bc);
+                        UIRendererGL::drawQuads(bq, ortho);
+                    }
+                }
+                else if (cmd.type == CMD_LINE_GRAPH && cmd.points.size() >= 2) {
+                    LumeVector<UIRendererGL::Vertex> lineVerts;
+                    lineVerts.reserve(cmd.points.size());
+                    float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f, a = cmd.col1.a / 255.0f;
+                    for (size_t p = 0; p < cmd.points.size(); ++p) {
+                        float lx = (float)cmd.points[p].x;
+                        float ly = (float)(cmd.points[p].y - currentScroll);
+                        lineVerts.push_back({ lx, ly, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, r, g, b, a, 0.0f });
+                    }
+                    UIRendererGL::drawLines(lineVerts, ortho, (float)cmd.param1);
+                }
+                else if (cmd.type == CMD_PARTICLES && cmd.elem) {
+                    auto& p = cmd.elem->props;
+                    LumeString pId = p.get("id");
+                    if (pId.empty()) pId = "parts_" + lume_to_string(cmd.y);
+                    ParticleFX::EmitterConfig cfg;
+                    cfg.type = p.get("type", "fireflies");
+                    cfg.count = p.getInt("count", 50);
+                    cfg.speed = (float)p.getInt("speed", 100) * 0.01f;
+                    cfg.direction = p.get("direction", "random");
+                    cfg.gravity = (float)p.getInt("gravity", 0) * 0.05f;
+                    cfg.wind = (float)p.getInt("wind", 0) * 0.05f;
+                    cfg.fade = p.getBool("fade", false);
+                    cfg.pulse = p.getBool("pulse", false);
+                    cfg.rotate = p.getBool("rotate", false);
+                    cfg.trail = p.getBool("trail", false);
+                    cfg.shape = p.get("shape", "circle");
+                    cfg.sizeMin = (float)p.getInt("size-min", p.getInt("size", 3));
+                    cfg.sizeMax = (float)p.getInt("size-max", p.getInt("size", 5));
+                    cfg.baseCol = p.getColor("color", {0, 255, 200, 255});
+                    auto& em = ParticleFX::getEmitter(pId, cfg, cmd.w, cmd.h);
+                    ParticleFX::updateEmitter(em, cmd.w, cmd.h);
+                    if (em.cfg.type == "matrix") {
+                        for (const auto& part : em.parts) {
+                            char buf[2] = {part.ch, '\0'};
+                            float alpha = part.a * (0.6f + 0.4f * sinf(part.life * 0.2f));
+                            CoreText::renderUI(buf, (int)(cmd.x + part.x), (int)(dy + part.y), 20, 20, (int)part.size, "Consolas", part.r, part.g, part.b, alpha, DT_LEFT | DT_TOP | DT_SINGLELINE);
+                        }
+                    }
+                    else {
+                        LumeVector<UIRendererGL::Vertex> pq;
+                        pq.reserve(em.parts.size() * 6);
+                        for (const auto& part : em.parts) {
+                            float px = (float)cmd.x + part.x;
+                            float py = (float)dy + part.y;
+                            float alpha = part.a;
+                            if (em.cfg.fade) {
+                                float progress = (float)part.life / (float)part.maxLife;
+                                alpha *= (progress < 0.2f) ? (progress / 0.2f) : (1.0f - (progress - 0.2f) / 0.8f);
+                            }
+                            else if (em.cfg.pulse) {
+                                alpha *= (0.4f + 0.6f * sinf(part.life * 0.08f));
+                            }
+                            if (em.cfg.trail || em.cfg.shape == "line") {
+                                float trailLen = 6.0f;
+                                float x0 = px - part.vx * trailLen, y0 = py - part.vy * trailLen;
+                                float x1 = px, y1 = py;
+                                float dx = x1 - x0, dy_line = y1 - y0;
+                                float len = sqrtf(dx * dx + dy_line * dy_line);
+                                if (len > 0.001f) {
+                                    float nx = (-dy_line / len) * (part.size * 0.5f);
+                                    float ny = (dx / len) * (part.size * 0.5f);
+                                    UIRendererGL::Vertex v0 = {x0 + nx, y0 + ny, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha * 0.2f, 0.0f};
+                                    UIRendererGL::Vertex v1 = {x0 - nx, y0 - ny, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha * 0.2f, 0.0f};
+                                    UIRendererGL::Vertex v2 = {x1 - nx, y1 - ny, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                    UIRendererGL::Vertex v3 = {x1 + nx, y1 + ny, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                    pq.push_back(v0);
+                                    pq.push_back(v1);
+                                    pq.push_back(v2);
+                                    pq.push_back(v0);
+                                    pq.push_back(v2);
+                                    pq.push_back(v3);
+                                }
+                            }
+                            else if (em.cfg.shape == "rect" || em.cfg.rotate) {
+                                float hw = part.size * 0.5f, hh = part.size * 0.5f;
+                                float c = cosf(part.angle), s = sinf(part.angle);
+                                float x1 = px - hw * c + hh * s, y1 = py - hw * s - hh * c;
+                                float x2 = px + hw * c + hh * s, y2 = py + hw * s - hh * c;
+                                float x3 = px + hw * c - hh * s, y3 = py + hw * s + hh * c;
+                                float x4 = px - hw * c - hh * s, y4 = py - hw * s + hh * c;
+                                UIRendererGL::Vertex v0 = {x1, y1, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                UIRendererGL::Vertex v1 = {x2, y2, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                UIRendererGL::Vertex v2 = {x3, y3, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                UIRendererGL::Vertex v3 = {x4, y4, 0, 0, 0, 0, 0, part.r, part.g, part.b, alpha, 0.0f};
+                                pq.push_back(v0);
+                                pq.push_back(v1);
+                                pq.push_back(v2);
+                                pq.push_back(v0);
+                                pq.push_back(v2);
+                                pq.push_back(v3);
+                            }
+                            else {
+                                UIRendererGL::addCircle(pq, px, py, part.size, part.r, part.g, part.b, alpha);
+                            }
+                        }
+                        UIRendererGL::drawQuads(pq, ortho);
+                    }
+                }
+                else if (cmd.type == CMD_SHADER && cmd.elem) {
+                    LumeString code = cmd.elem->props.get("code", "");
+                    if (!code.empty()) {
+                        auto& pass = CustomShaders::get(code);
+                        if (pass.valid) {
+                            bool isFixed = cmd.elem->props.getBool("fixed", false);
+                            float rx = isFixed ? 0.0f : (float)cmd.x;
+                            float ry = isFixed ? 0.0f : (float)dy;
+                            float rw = isFixed ? (float)w : (float)cmd.w;
+                            float rh = isFixed ? (float)h : (float)cmd.h;
+                            glUseProgram(pass.prog);
+                            glUniformMatrix4fv(pass.uOrtho, 1, GL_FALSE, ortho.m);
+                            glUniform2f(pass.uRes, rw, rh);
+                            glUniform1f(pass.uTime, (float)getHighResTime());
+                            int mx = 0, my = 0;
+                            Bindings::get_mouse(&mx, &my);
+                            float mouseX = (float)(mx - (int)rx);
+                            float mouseY = rh - (float)(my - (int)ry);
+                            glUniform2f(pass.uMouse, mouseX, mouseY);
+                            glUniform1f(pass.uScroll, isFixed ? 0.0f : (float)currentScroll);
+                            glUniform1f(pass.uRadius, (float)cmd.param1);
+                            glUniform1f(pass.uOpacity, cmd.floatParam);
+                            glUniform4f(pass.uBox, rx, ry, rw, rh);
+                            float quadVerts[12] = {
+                                rx, ry,
+                                rx + rw, ry,
+                                rx + rw, ry + rh,
+                                rx, ry,
+                                rx + rw, ry + rh,
+                                rx, ry + rh
+                            };
+                            glEnable(GL_BLEND);
+                            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                            glBindVertexArray(pass.vao);
+                            glBindBuffer(GL_ARRAY_BUFFER, pass.vbo);
+                            glBufferData(GL_ARRAY_BUFFER, sizeof(quadVerts), quadVerts, GL_DYNAMIC_DRAW);
+                            glDrawArrays(GL_TRIANGLES, 0, 6);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glBindVertexArray(0);
+                            glUseProgram(0);
+                        }
+                    }
+                }
+                else if (cmd.type == CMD_ICON && !cmd.text.empty()) {
+                    LumeVector<SVGParser::SubPath> paths;
+                    float minX, minY, maxX, maxY;
+                    SVGParser::parsePath(cmd.text.c_str(), paths, minX, minY, maxX, maxY);
+                    float pathW = maxX - minX;
+                    float pathH = maxY - minY;
+                    if (pathW > 0.001f && pathH > 0.001f && !paths.empty()) {
+                        float vb = cmd.elem ? (float)cmd.elem->props.getInt("viewbox", 0) : 0.0f;
+                        float scale = (vb > 0.0f) ? ((float)cmd.w / vb) : ((float)cmd.w / (pathW > pathH ? pathW : pathH));
+                        float offX = (float)cmd.x - minX * scale + ((float)cmd.w - pathW * scale) * 0.5f;
+                        float offY = (float)dy - minY * scale + ((float)cmd.h - pathH * scale) * 0.5f;
+                        bool isStroke = cmd.elem ? cmd.elem->props.getBool("stroke", false) : false;
+                        float strokeWidth = cmd.elem ? (float)cmd.elem->props.getInt("stroke-width", 2) : 2.0f;
+                        float r = cmd.col1.r / 255.0f, g = cmd.col1.g / 255.0f, b = cmd.col1.b / 255.0f, a = cmd.col1.a / 255.0f;
+                        if (isStroke) {
+                            for (const auto& sp : paths) {
+                                if (sp.pts.size() < 2) continue;
+                                LumeVector<UIRendererGL::Vertex> lineVerts;
+                                lineVerts.reserve(sp.pts.size() + (sp.closed ? 1 : 0));
+                                for (const auto& pt : sp.pts) {
+                                    lineVerts.push_back({pt.x * scale + offX, pt.y * scale + offY, 0,0,0,0,0, r, g, b, a, 0});
+                                }
+                                if (sp.closed && !sp.pts.empty()) {
+                                    lineVerts.push_back({sp.pts[0].x * scale + offX, sp.pts[0].y * scale + offY, 0,0,0,0,0, r, g, b, a, 0});
+                                }
+                                UIRendererGL::drawLines(lineVerts, ortho, strokeWidth);
+                            }
+                        }
+                        else {
+                            LumeVector<UIRendererGL::Vertex> fanVerts;
+                            for (const auto& sp : paths) {
+                                if (sp.pts.size() < 3) continue;
+                                float anchorX = sp.pts[0].x * scale + offX;
+                                float anchorY = sp.pts[0].y * scale + offY;
+                                for (size_t i = 1; i < sp.pts.size() - 1; ++i) {
+                                    fanVerts.push_back({anchorX, anchorY, 0,0,0,0,0, 1,1,1,1, 0});
+                                    fanVerts.push_back({sp.pts[i].x * scale + offX, sp.pts[i].y * scale + offY, 0,0,0,0,0, 1,1,1,1, 0});
+                                    fanVerts.push_back({sp.pts[i+1].x * scale + offX, sp.pts[i+1].y * scale + offY, 0,0,0,0,0, 1,1,1,1, 0});
+                                }
+                            }
+                            if (!fanVerts.empty()) {
+                                glEnable(GL_STENCIL_TEST);
+                                glClear(GL_STENCIL_BUFFER_BIT);
+                                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                                glStencilFunc(GL_ALWAYS, 0, 0xFF);
+                                glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+                                UIRendererGL::drawQuads(fanVerts, ortho);
+                                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                                glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+                                glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
+                                LumeVector<UIRendererGL::Vertex> coverQuad;
+                                UIRendererGL::addRoundedRect(coverQuad, (float)cmd.x, (float)dy, (float)cmd.w, (float)cmd.h, 0.0f, r, g, b, a);
+                                UIRendererGL::drawQuads(coverQuad, ortho);
+                                glDisable(GL_STENCIL_TEST);
+                            }
+                        }
+                    }
+                }
             }
-            this->docDC = nullptr;
-            SetViewportOrgEx(targetDC, originalOrg.x, originalOrg.y, NULL);
             hits = docHits;
             for (auto& hit : hits) {
                 int currentScroll = scrollY;
@@ -8647,20 +11100,23 @@ namespace Render {
                 hit.r.top -= currentScroll;
                 hit.r.bottom -= currentScroll;
             }
-            for (auto& gl : glCanvases) {
-                GLCanvas::place(gl.id, gl.x, gl.y - scrollY + TOOLBAR_H, gl.w, gl.h, scrollY, TOOLBAR_H);
-            }
         }
     };
 }
-LumeString escapeHtp(const LumeString& s) {
+Render::Engine g_ren;
+LumeString escapeHtp(const char* s) {
     LumeString res;
-    for (char c : s) {
+    if (!s) return res;
+    for (int i = 0; s[i]; i++) {
+        char c = s[i];
         if (c == '"') res += "\\\"";
         else if (c == '\\') res += "\\\\";
         else if (c != '\r') res += c;
     }
     return res;
+}
+inline LumeString escapeHtp(const LumeString& s) {
+    return escapeHtp(s.c_str());
 }
 namespace Pages {
     LumeString readF(const LumeString& p) {return fastReadFile(p);}
@@ -8682,7 +11138,7 @@ namespace Pages {
   @br{size:8;}
   @text {id:"search_err"; content:""; size:14; color:"#ef4444"; align:"center";}
 }
-@block { align:"center"; padding:30; margin:10; background:"#09090b";
+@block {align:"center"; padding:30; margin:10; background:"#09090b";
     @row {align:"center"; gap:20;
         @column {background:"#18181b"; padding:25; border-radius:10; width:280;
             @text {content:"3D Graphics"; size:20; color:"#fafafa"; bold:"true";}
@@ -8775,7 +11231,6 @@ namespace Pages {
   @text {content:"The architecture behind the custom engine."; size:18; color:"#a1a1aa"; italic:"true"; align:"center";}
 }
 @block {align:"center"; padding:20; margin:0; background:"#09090b";
-    /* Ряд 1: Рендеринг и Lua */
     @row {align:"center"; gap:20;
         @column {background:"#18181b"; padding:25; border-radius:10; width:300;
             @text {content:"[*] Custom Rendering"; size:20; color:"#fafafa"; bold:"true";}
@@ -8789,7 +11244,6 @@ namespace Pages {
         }
     }
     @br {size:20;}
-    /* Ряд 2: OpenGL и Плагины */
     @row {align:"center"; gap:20;
         @column {background:"#18181b"; padding:25; border-radius:10; width:300;
             @text {content:"[>] OpenGL Acceleration"; size:20; color:"#fafafa"; bold:"true";}
@@ -8803,7 +11257,6 @@ namespace Pages {
         }
     }
     @br {size:20;}
-    /* Ряд 3: WASM и Сеть (Ровно 6 карточек) */
     @row {align:"center"; gap:20;
         @column {background:"#18181b"; padding:25; border-radius:10; width:300;
             @text {content:"[#] WebAssembly Runtime"; size:20; color:"#fafafa"; bold:"true";}
@@ -8825,7 +11278,7 @@ namespace Pages {
         return R"htp(
 @page {title:"Lume - Modern 3D Engine"; background:"#09090b";}
 @block {align:"center"; padding:30; background:"#09090b"; margin:0;
-  @text {content:"Modern OpenGL (Core Profile)"; size:36; color:"#fafafa"; bold:"true"; align:"center";}
+  @text {content:"312 (Core Profile)"; size:36; color:"#fafafa"; bold:"true"; align:"center";}
   @br {size:5;}
   @text {content:"Powered by GLSL Shaders & Hardware Vertex Buffer Objects (VBO/VAO)"; size:15; color:"#10b981"; align:"center";}
 }
@@ -8835,7 +11288,7 @@ namespace Pages {
     @br {size:20;}
     @row {align:"center"; gap:20;
       @button {id:"btn_spin"; content:"Toggle Animation"; width:160; height:35; background:"#3f3f46"; color:"#ffffff"; border-radius:6;}
-      @text {id:"gl_status"; content:"Status: Animated"; size:15; color:"#10b981";}
+      @text {id:"gl_status"; content:"Status: Animated"; size:15; color:"#10b981"; width:150;}
     }
   }
   @br {size:30;}
@@ -8899,11 +11352,13 @@ namespace Pages {
     gl_end_render('gl1')
   end
   local function render()
-    if not gl_available() or not prog or not mesh then return end
-    if not gl_begin_render('gl1', 600, 400) then return end
+    if not gl_available() then return end
     local curW, curH = 600, 400
     if is_fullscreen() then curW, curH = get_window_size() end
     if curH == 0 then curH = 1 end
+    if not gl_begin_render('gl1', curW, curH) then return end
+    if not prog or not mesh then init_gl() end
+    if not prog or not mesh then gl_end_render('gl1') return end
     gl_viewport(0, 0, curW, curH)
     gl_clear(0.04, 0.04, 0.06, 1)
     gl_enable(GL_DEPTH_TEST)
@@ -8944,13 +11399,13 @@ namespace Pages {
 @block {align:"center"; padding:0; margin:10; background:"#09090b";
   @row {align:"center"; gap:20;
     @column {background:"#18181b"; padding:25; border-radius:12; width:320;
-      @text {content:"1. Cloud Plugin Loader"; size:20; color:"#3b82f6"; bold:"true";}
+      @text {content:"1. Plugin Status"; size:20; color:"#3b82f6"; bold:"true";}
       @divider {color:"#27272a"; thickness:1; margin:15;}
-      @text {content:"Click below to download and inject the official 'SystemMon' plugin directly into RAM."; size:14; color:"#a1a1aa";}
+      @text {content:"Drop 'sysmon.dll' into /plugins/ folder and enable it via Menu -> Plugins."; size:14; color:"#a1a1aa";}
       @br {size:20;}
-      @button {id:"btn_load_plg"; content:"Inject SystemMon"; width:220; height:35; background:"#2563eb"; color:"#ffffff"; border-radius:6;}
+      @button {id:"btn_load_plg"; content:"Check Status"; width:220; height:35; background:"#2563eb"; color:"#ffffff"; border-radius:6;}
       @br {size:10;}
-      @text {id:"plg_status"; content:"Status: Not Loaded"; size:13; color:"#f59e0b";}
+      @text {id:"plg_status"; content:"Status: Checking..."; size:13; color:"#f59e0b";}
     }
     @column {background:"#18181b"; padding:25; border-radius:12; width:320;
       @text {content:"2. Hardware Monitor"; size:20; color:"#10b981"; bold:"true";}
@@ -8982,13 +11437,13 @@ namespace Pages {
         #version 330 core
         layout(location = 0) in vec3 aPos;
         uniform mat4 uMVP;
-        void main() { gl_Position = uMVP * vec4(aPos, 1.0); }
+        void main() {gl_Position = uMVP * vec4(aPos, 1.0);}
     ]]
     local fs = [[
         #version 330 core
         uniform vec4 uColor;
         out vec4 FragColor;
-        void main() { FragColor = uColor; }
+        void main() {FragColor = uColor;}
     ]]
     prog = gl_create_program(vs, fs)
   end
@@ -9006,6 +11461,7 @@ namespace Pages {
         table.insert(verts, history[i])
         table.insert(verts, 0)
     end
+    if mesh then gl_delete_mesh(mesh) end
     mesh = gl_create_mesh(verts, nil, 3)
     local mvp = mat4_transform(curOrtho, 0, 0, 0, 1, 1, 1, 0, 0)
     gl_uniform_mat4(prog, "uMVP", mvp)
@@ -9016,29 +11472,28 @@ namespace Pages {
     gl_refresh('gl_graph')
   end
   local timer_id = nil
-  on_click('btn_load_plg', function()
-    local ok = plugin_from_net("https://raw.githubusercontent.com/Lume-corp/LumeSources/refs/heads/main/plugins/aaOfficial/V0.7.1/sysmon.dll")
-    if ok then
+  local function check_plugin()
+    if is_loaded_plugin("sysmon") then
       set_text('plg_status', 'Status: Loaded & Active!')
       set_prop('plg_status', 'color', '#10b981')
-      if sysmon_get_cpu then
-         if not timer_id then
-             timer_id = set_timer(200, function()
-                 local cpu = sysmon_get_cpu()
-                 local ram = sysmon_get_ram()
-                 set_text('txt_cpu', math.floor(cpu) .. "%")
-                 set_text('txt_ram', math.floor(ram) .. " MB")
-                 for i=1, 49 do history[i] = history[i+1] end
-                 history[50] = cpu
-                 draw_graph()
-             end)
-         end
+      if sysmon_get_cpu and not timer_id then
+         timer_id = set_timer(200, function()
+             local cpu = sysmon_get_cpu()
+             local ram = sysmon_get_ram()
+             set_text('txt_cpu', math.floor(cpu) .. "%")
+             set_text('txt_ram', math.floor(ram) .. " MB")
+             for i=1, 49 do history[i] = history[i+1] end
+             history[50] = cpu
+             draw_graph()
+         end)
       end
     else
-      set_text('plg_status', 'Status: Injection Failed')
-      set_prop('plg_status', 'color', '#ef4444')
+      set_text('plg_status', 'Status: Disabled (Enable in Menu -> Plugins)')
+      set_prop('plg_status', 'color', '#f59e0b')
     end
-  end)
+  end
+  on_click('btn_load_plg', check_plugin)
+  check_plugin()
   draw_graph()
 }
 )htp";
@@ -9053,9 +11508,7 @@ namespace Pages {
 }
 @block {align:"center"; padding:30; margin:10; background:"#18181b"; border-radius:12;
   @text {content:"Calculate via WASM Module"; size:20; color:"#10b981"; bold:"true"; align:"center";}
-  @divider {color:"#27272a"; thickness:1; margin:15; }
-  
-  /* ЗДЕСЬ ИЗМЕНЕНИЯ: добавил width и align для текста внутри row */
+  @divider {color:"#27272a"; thickness:1; margin:15;}
   @row {align:"center"; gap:15;
     @input {id:"num_a"; placeholder:"Number A"; width:100; height:35;}
     @text {content:"+"; size:24; color:"#fafafa"; width:30; align:"center";}
@@ -9094,66 +11547,67 @@ namespace Pages {
             "  @button{content:\"Back to Home\";url:\"about:home\";background:\"#ff4444\";color:\"#ffffff\";size:16;width:150;height:40;border-radius:6;}\n}\n";
     }
 }
-HTP::Doc g_docs[MAX_LUME_TABS];
-Render::Engine g_rens[MAX_LUME_TABS];
-LumeVector<LumeString> g_hists[MAX_LUME_TABS];
-int g_histPoss[MAX_LUME_TABS];
-#define g_doc g_docs[g_tabIdx]
-#define g_ren g_rens[g_tabIdx]
-#define g_hist g_hists[g_tabIdx]
-#define g_histPos g_histPoss[g_tabIdx]
 LumeString buildTextHtp(const LumeString& rawText) {
     LumeString htp = "@page {title:\"Text Document\"; background:\"#1e1e1e\";}\n";
-    htp += "@column {padding:10; background:\"#1e1e1e\";}\n";
+    htp += "@column {padding:15; background:\"#1e1e1e\"; align:\"left\";}\n";
     size_t pos = 0;
+    const size_t MAX_LINE_CHUNK = 256;
     while (pos < rawText.length()) {
         size_t next = rawText.find('\n', pos);
         LumeString line = (next == LumeString::npos) ? rawText.substr(pos) : rawText.substr(pos, next - pos);
         pos = (next == LumeString::npos) ? rawText.length() : next + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        LumeString escaped;
-        for (char c : line) {
-            if (c == '"') escaped += "\\\"";
-            else if (c == '\\') escaped += "\\\\";
-            else if (c == '{') escaped += "\\{";
-            else if (c == '}') escaped += "\\}";
-            else escaped += c;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) {
+            htp += "  @br {size:10;}\n";
+            continue;
         }
-        if (escaped.empty()) {
-            htp += "  @br { size:14; }\n";
-        }
-        else {
-            htp += "  @text { content:\"" + escaped + "\"; size:14; color:\"#cccccc\"; font:\"Consolas\"; }\n";
+        size_t linePos = 0;
+        while (linePos < line.length()) {
+            size_t take = line.length() - linePos;
+            if (take > MAX_LINE_CHUNK) take = MAX_LINE_CHUNK;
+            LumeString chunk = line.substr(linePos, take);
+            linePos += take;
+            LumeString escaped;
+            escaped.reserve(chunk.length() * 2);
+            for (char c : chunk) {
+                if (c == '"') escaped += "\\\"";
+                else if (c == '\\') escaped += "\\\\";
+                else if (c == '{') escaped += "\\{";
+                else if (c == '}') escaped += "\\}";
+                else if ((unsigned char)c >= 32 || c == '\t') escaped += c;
+            }
+            if (!escaped.empty()) {
+                htp += "  @text {content:\"" + escaped + "\"; size:13; color:\"#d4d4d8\"; font:\"Consolas\";}\n";
+            }
         }
     }
+    htp += "}\n";
     return htp;
 }
+static LumePair<LumeString, LumeString> formatMarkdownInline(LumeString text) {
+    bool bold = false, italic = false;
+    if (text.find("**") != LumeString::npos && text.rfind("**") != text.find("**")) {
+        bold = true;
+        size_t pos;
+        while ((pos = text.find("**")) != LumeString::npos) text.erase(pos, 2);
+    }
+    else if (text.find("*") != LumeString::npos && text.rfind("*") != text.find("*")) {
+        italic = true;
+        size_t pos;
+        while ((pos = text.find("*")) != LumeString::npos) text.erase(pos, 1);
+    }
+    LumeString props;
+    if (bold) props += "bold:\"true\"; ";
+    if (italic) props += "italic:\"true\"; ";
+    return LumePair<LumeString, LumeString>(text, props);
+}
+
 LumeString parseMarkdown(const LumeString& mdText) {
     LumeString htp = "@page {title:\"Markdown Document\"; background:\"#09090b\";}\n";
     htp += "@column {padding:20; background:\"#09090b\"; align:\"left\";}\n";
     bool inCodeBlock = false;
     bool inDetails = false;
     bool inList = false;
-    auto formatInline = [](LumeString text) {
-        bool bold = false, italic = false;
-        if (text.find("**") != LumeString::npos && text.rfind("**") != text.find("**")) {
-            bold = true;
-            size_t pos;
-            while ((pos = text.find("**")) != LumeString::npos) text.erase(pos, 2);
-        }
-        else if (text.find("*") != LumeString::npos && text.rfind("*") != text.find("*")) {
-            italic = true;
-            size_t pos;
-            while ((pos = text.find("*")) != LumeString::npos) text.erase(pos, 1);
-        }
-        LumeString props;
-        if (bold) props += "bold:\"true\"; ";
-        if (italic) props += "italic:\"true\"; ";
-        return LumePair<LumeString, LumeString>(text, props);
-        };
-    auto closeList = [&]() {
-        if (inList) { htp += "  }\n"; inList = false; }
-        };
     size_t pos = 0;
     while (pos < mdText.length()) {
         size_t next = mdText.find('\n', pos);
@@ -9162,12 +11616,18 @@ LumeString parseMarkdown(const LumeString& mdText) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
 
         if (line.empty()) {
-            closeList();
+            if (inList) {
+                htp += "  }\n";
+                inList = false;
+            }
             if (!inCodeBlock) htp += "  @br {size:10;}\n";
             continue;
         }
         if (line.find("```") == 0) {
-            closeList();
+            if (inList) {
+                htp += "  }\n";
+                inList = false;
+            }
             inCodeBlock = !inCodeBlock;
             if (inCodeBlock) htp += "  @block {background:\"#1e1e1e\"; padding:10; border-radius:6; margin:5; align:\"left\";\n";
             else htp += "  }\n";
@@ -9178,7 +11638,10 @@ LumeString parseMarkdown(const LumeString& mdText) {
             continue;
         }
         if (line.find("<details>") != LumeString::npos) {
-            closeList();
+            if (inList) {
+                htp += "  }\n";
+                inList = false;
+            }
             inDetails = true;
             htp += "  @block {background:\"#18181b\"; padding:15; border-radius:8; margin:5; align:\"left\";\n";
             continue;
@@ -9199,7 +11662,10 @@ LumeString parseMarkdown(const LumeString& mdText) {
         int hLevel = 0;
         while (hLevel < line.length() && line[hLevel] == '#') hLevel++;
         if (hLevel > 0 && hLevel <= 6 && line[hLevel] == ' ') {
-            closeList();
+            if (inList) {
+                htp += "  }\n";
+                inList = false;
+            }
             LumeString text = line.substr(hLevel + 1);
             int size = 32 - (hLevel * 3);
             htp += "  @text {content:\"" + escapeHtp(text) + "\"; size:" + lume_to_string(size) + "; color:\"#ffffff\"; bold:\"true\";}\n";
@@ -9211,36 +11677,222 @@ LumeString parseMarkdown(const LumeString& mdText) {
                 htp += "  @list {\n";
                 inList = true;
             }
-            auto fmt = formatInline(line.substr(2));
+            auto fmt = formatMarkdownInline(line.substr(2));
             htp += "    @item {content:\"" + escapeHtp(fmt.first) + "\"; size:15; color:\"#d4d4d8\"; " + fmt.second + "}\n";
             continue;
         }
-        closeList();
-        auto fmt = formatInline(line);
+        if (inList) {
+            htp += "  }\n";
+            inList = false;
+        }
+        auto fmt = formatMarkdownInline(line);
         htp += "  @text {content:\"" + escapeHtp(fmt.first) + "\"; size:15; color:\"#a1a1aa\"; " + fmt.second + "}\n";
     }
-    closeList();
+    if (inList) {
+        htp += "  }\n";
+        inList = false;
+    }
     htp += "}\n";
     return htp;
 }
 void updateTabTitle(int idx);
 void processLCFG(const LumeString& content, const LumeString& lcfgUrl);
+namespace Extensions {
+    struct ManifestV2 {
+        LumeString id;
+        LumeString name;
+        LumeString version;
+        LumeString author;
+        LumeString description;
+        LumeString matches;
+        LumeString formats;
+        bool allow_http = false;
+        bool enabled = true;
+        LumeString folderPath;
+        LumeVector<LumePair<LumeString, LumeString>> scripts;
+    };
+    static LumeVector<ManifestV2> g_extensions;
+    LumeWString getExtDir() {
+        wchar_t ep[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, ep, MAX_PATH);
+        LumeWString dir = ep;
+        auto ls = dir.find_last_of(L"\\/");
+        dir = (ls != LumeWString::npos) ? dir.substr(0, ls + 1) : L".\\";
+        LumeWString ed = dir + L"extensions\\";
+        CreateDirectoryW(ed.c_str(), nullptr);
+        return ed;
+    }
+    static bool matchPattern(const char* pat, const char* str) {
+        while (*pat) {
+            if (*pat == '*') {
+                pat++;
+                if (!*pat) return true;
+                while (*str) {
+                    if (matchPattern(pat, str)) return true;
+                    str++;
+                }
+                return false;
+            }
+            if (*pat != *str && *pat != '?') return false;
+            pat++; str++;
+        }
+        return *str == '\0';
+    }
+    static bool urlMatchesRule(const LumeString& ruleList, const LumeString& url) {
+        if (ruleList.empty() || ruleList == "*") return true;
+        size_t pos = 0;
+        while (pos < ruleList.length()) {
+            size_t comma = ruleList.find(',', pos);
+            LumeString rule = (comma == LumeString::npos) ? ruleList.substr(pos) : ruleList.substr(pos, comma - pos);
+            pos = (comma == LumeString::npos) ? ruleList.length() : comma + 1;
+            while (!rule.empty() && (rule.front() == ' ' || rule.front() == '\t')) rule.erase(rule.begin());
+            while (!rule.empty() && (rule.back() == ' ' || rule.back() == '\t')) rule.pop_back();
+            if (matchPattern(rule.c_str(), url.c_str())) return true;
+            if (rule.find("://*.") != LumeString::npos) {
+                LumeString altRule = rule;
+                size_t starDot = altRule.find("*.");
+                altRule.erase(starDot, 2);
+                if (matchPattern(altRule.c_str(), url.c_str())) return true;
+            }
+        }
+        return false;
+    }
+    static bool formatMatchesRule(const LumeString& formatList, const LumeString& currentFormat) {
+        if (formatList.empty() || formatList == "*") return true;
+        size_t pos = 0;
+        while (pos < formatList.length()) {
+            size_t comma = formatList.find(',', pos);
+            LumeString f = (comma == LumeString::npos) ? formatList.substr(pos) : formatList.substr(pos, comma - pos);
+            pos = (comma == LumeString::npos) ? formatList.length() : comma + 1;
+            while (!f.empty() && (f.front() == ' ' || f.front() == '\t')) f.erase(f.begin());
+            while (!f.empty() && (f.back() == ' ' || f.back() == '\t')) f.pop_back();
+            if (fast_streq(f.c_str(), currentFormat.c_str())) return true;
+        }
+        return false;
+    }
+    void scan() {
+        LumeMap<LumeString, bool> prevEnabled;
+        for (const auto& ext : g_extensions) {
+            prevEnabled[ext.id] = ext.enabled;
+        }
+        g_extensions.clear();
+        LumeWString baseDir = getExtDir();
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hf = FindFirstFileW((baseDir + L"*").c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                lstrcmpW(fd.cFileName, L".") != 0 && lstrcmpW(fd.cFileName, L"..") != 0) {
+                LumeWString extFolder = baseDir + fd.cFileName + L"\\";
+                LumeWString manifestPath = extFolder + L"manifest.lcfg";
+                LumeString content = fastReadFile(wstring_to_utf8(manifestPath).c_str());
+                if (!content.empty()) {
+                    ManifestV2 m;
+                    m.id = wstring_to_utf8(fd.cFileName);
+                    m.name = m.id;
+                    m.folderPath = wstring_to_utf8(extFolder);
+                    m.formats = "*";
+                    auto it = prevEnabled.find(m.id);
+                    if (it != prevEnabled.end()) {
+                        m.enabled = it->second;
+                    }
+                    else {
+                        m.enabled = true;
+                    }
+                    LumeString section = "";
+                    size_t pos = 0;
+                    while (pos < content.length()) {
+                        size_t next = content.find('\n', pos);
+                        LumeString line = (next == LumeString::npos) ? content.substr(pos) : content.substr(pos, next - pos);
+                        pos = (next == LumeString::npos) ? content.length() : next + 1;
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
+                        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                        if (line.empty() || line[0] == ';' || line.find("//") == 0) continue;
+                        if (line.front() == '[' && line.back() == ']') {
+                            section = line.substr(1, line.length() - 2);
+                            continue;
+                        }
+                        size_t eq = line.find('=');
+                        if (eq != LumeString::npos) {
+                            LumeString key = line.substr(0, eq);
+                            LumeString val = line.substr(eq + 1);
+                            while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+                            while (!val.empty() && (val.front() == ' ' || val.front() == '\t' || val.front() == '"')) val.erase(val.begin());
+                            while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '"')) val.pop_back();
+                            if (section == "scripts") {
+                                m.scripts.push_back({key, val});
+                            }
+                            else {
+                                if (key == "name") m.name = val;
+                                else if (key == "version") m.version = val;
+                                else if (key == "author") m.author = val;
+                                else if (key == "description") m.description = val;
+                                else if (key == "matches") m.matches = val;
+                                else if (key == "formats" || key == "engines") m.formats = val;
+                                else if (key == "http") m.allow_http = (val == "true" || val == "1");
+                                else {
+                                    m.scripts.push_back({key, val});
+                                }
+                            }
+                        }
+                    }
+                    g_extensions.push_back(m);
+                }
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    void runForUrl(const LumeString& url, const LumeString& pageFormat) {
+        for (auto& ext : g_extensions) {
+            if (!ext.enabled) continue;
+            if (!formatMatchesRule(ext.formats, pageFormat)) continue;
+            if (!urlMatchesRule(ext.matches, url)) continue;
+            bool canHttp = g_opt_ext_http && ext.allow_http;
+            bool prevHttp = g_opt_lua_http;
+            for (const auto& s : ext.scripts) {
+                LumeString lang = s.first;
+                LumeString filename = s.second;
+                LumeString fullPath = ext.folderPath + filename;
+                LumeString code = fastReadFile(fullPath.c_str());
+                if (code.empty()) continue;
+                if (lang == "lua") {
+                    if (!Script::g_L) continue;
+                    lua_pushstring(Script::g_L, url.c_str());
+                    lua_setglobal(Script::g_L, "CURRENT_URL");
+                    lua_pushstring(Script::g_L, pageFormat.c_str());
+                    lua_setglobal(Script::g_L, "PAGE_FORMAT");
+
+                    if (!canHttp) g_opt_lua_http = false;
+                    Script::exec(code.c_str());
+                    g_opt_lua_http = prevHttp;
+                }
+                else {
+                    auto it = Plugins::g_scriptEngines.find(lang);
+                    if (it != Plugins::g_scriptEngines.end() && it->second) {
+                        it->second(code.c_str());
+                    }
+                }
+            }
+        }
+    }
+}
 void loadContent(const LumeString& content, const LumeString& url, bool isInternalHtp = false) {
     LumeString cleanUrl = url;
-    if (cleanUrl.length() > 5 && cleanUrl.substr(cleanUrl.length() - 5) == " !raw") cleanUrl = cleanUrl.substr(0, cleanUrl.length() - 5);
-    else if (cleanUrl.length() > 5 && cleanUrl.substr(cleanUrl.length() - 5) == " !htp") cleanUrl = cleanUrl.substr(0, cleanUrl.length() - 5);
+    bool forceRaw = extractFlag(cleanUrl, "!raw");
+    bool forceHtp = extractFlag(cleanUrl, "!htp");
     LumeString ext_check;
     auto dot_check = cleanUrl.find_last_of('.');
     if (dot_check != LumeString::npos) {
         ext_check = cleanUrl.substr(dot_check);
         CharLowerBuffA(&ext_check[0], (DWORD)ext_check.length());
     }
-    if (!isInternalHtp && ext_check == ".lcfg" && url.find(" !raw") == LumeString::npos) {
+    if (!isInternalHtp && ext_check == ".lcfg" && !forceRaw) {
         processLCFG(content, url);
         return;
     }
     LumeString finalContent = content;
-    LumeString displayUrl = url;
+    LumeString displayUrl = cleanUrl;
     if (Plugins::g_activeCustomEngine) {
         if (Plugins::g_activeCustomPageContext && Plugins::g_activeCustomEngine->free_page) {
             Plugins::g_activeCustomEngine->free_page(Plugins::g_activeCustomPageContext);
@@ -9264,10 +11916,12 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
         }
         Plugins::g_activeProtocol = &Plugins::g_protocols[scheme];
         Plugins::g_activeCustomPageContext = (void*)ptrVal;
-        g_curUrl = displayUrl;
+        g_curUrl = url;
         g_ren.setScroll(0);
-        SetWindowTextU(g_mainWnd, (LumeString("Lume [") + scheme + LumeString("] - ") + displayUrl).c_str());
-        SetWindowTextU(g_addressBar, url.c_str());
+        if (g_tabIdx == ::g_selectedTab) {
+            SetWindowTextU(g_mainWnd, (LumeString("Lume [") + scheme + LumeString("] - ") + displayUrl).c_str());
+            SetWindowTextU(g_addressBar, url.c_str());
+        }
         LumeString clean = displayUrl;
         size_t schemePos = clean.find("://");
         if (schemePos != LumeString::npos) clean = clean.substr(schemePos + 3);
@@ -9278,14 +11932,8 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
         g_doc.title = "[" + scheme + "] " + pageName;
         updateTabTitle(g_tabIdx);
         invalidateDOM();
+        Extensions::runForUrl(displayUrl, scheme);
         return;
-    }
-    bool forceRaw = false, forceHtp = false;
-    if (displayUrl.length() > 5 && displayUrl.substr(displayUrl.length() - 5) == " !raw") {
-        forceRaw = true; displayUrl = displayUrl.substr(0, displayUrl.length() - 5);
-    }
-    else if (displayUrl.length() > 5 && displayUrl.substr(displayUrl.length() - 5) == " !htp") {
-        forceHtp = true; displayUrl = displayUrl.substr(0, displayUrl.length() - 5);
     }
     LumeString ext;
     auto dot = displayUrl.find_last_of('.');
@@ -9297,10 +11945,12 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
     if (!isInternalHtp && !forceHtp && !forceRaw && customEngineIt != Plugins::g_customPages.end()) {
         Plugins::g_activeCustomEngine = &customEngineIt->second;
         Plugins::g_activeCustomPageContext = Plugins::g_activeCustomEngine->load_page(displayUrl.c_str(), content.c_str(), content.length());
-        g_curUrl = displayUrl;
+        g_curUrl = url;
         g_ren.setScroll(0);
-        SetWindowTextU(g_mainWnd, (LumeString("Lume (Custom Render) - ") + displayUrl).c_str());
-        SetWindowTextU(g_addressBar, url.c_str());
+        if (g_tabIdx == ::g_selectedTab) {
+            SetWindowTextU(g_mainWnd, (LumeString("Lume (Custom Render) - ") + displayUrl).c_str());
+            SetWindowTextU(g_addressBar, url.c_str());
+        }
         LumeString pageName = displayUrl;
         auto lastSlash = pageName.find_last_of("/\\");
         if (lastSlash != LumeString::npos && lastSlash + 1 < pageName.length()) {
@@ -9309,11 +11959,15 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
         g_doc.title = pageName;
         updateTabTitle(g_tabIdx);
         invalidateDOM();
+        LumeString fmtName = (ext.length() > 1 && ext[0] == '.') ? ext.substr(1) : ext;
+        Extensions::runForUrl(displayUrl, fmtName);
         return;
     }
+    bool isText = false;
     if (!isInternalHtp) {
-        bool isText = false;
-        if (forceRaw) isText = true;
+        if (forceRaw) {
+            isText = true;
+        }
         else if (!forceHtp) {
             LumeString path = displayUrl;
             auto q = path.find('?'); if (q != LumeString::npos) path = path.substr(0, q);
@@ -9325,8 +11979,14 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
                     LumeString p_ext = path.substr(p_dot);
                     CharLowerBuffA(&p_ext[0], (DWORD)p_ext.length());
                     if (p_ext == ".txt" || p_ext == ".json" || p_ext == ".log" || p_ext == ".cpp" || p_ext == ".h") isText = true;
-                    else if (p_ext == ".md") { finalContent = parseMarkdown(content); isText = false; }
-                    else if (p_ext == ".wasm") { finalContent = "@page{title:\"WASM Module\";background:\"#09090b\";}@block{align:\"center\";padding:50;@text{content:\"WebAssembly Binary Module\";size:30;color:\"#10b981\";bold:\"true\";}@br{size:10;}@text{content:\"Size: " + lume_to_string(content.size()) + " bytes\";size:16;color:\"#a1a1aa\";}}"; isText = false; }
+                    else if (p_ext == ".md") {
+                        finalContent = parseMarkdown(content);
+                        isText = false;
+                    }
+                    else if (p_ext == ".wasm") {
+                        finalContent = "@page{title:\"WASM Module\";background:\"#09090b\";}@block{align:\"center\";padding:50;@text{content:\"WebAssembly Binary Module\";size:30;color:\"#10b981\";bold:\"true\";}@br{size:10;}@text{content:\"Size: " + lume_to_string(content.size()) + " bytes\";size:16;color:\"#a1a1aa\";}}";
+                        isText = false;
+                    }
                 }
             }
         }
@@ -9337,12 +11997,12 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
     g_doc = p.parse(finalContent);
     g_domIdMap.clear();
     HTP::indexDomTree(g_doc.root);
-    g_curUrl = displayUrl;
+    g_curUrl = url;
     g_ren.setScroll(0);
     struct Runner {
         void run(LumeSharedPtr<HTP::Elem> e) {
             if (!e) return;
-            if (e->type == HTP::EType::SCRIPT && !e->scriptCode.empty()) {
+            if (!g_opt_noscript && e->type == HTP::EType::SCRIPT && !e->scriptCode.empty()) {
                 LumeString lang = e->props.get("lang", "lua");
                 if (lang == "lua") Script::exec(e->scriptCode.c_str());
                 else {
@@ -9355,10 +12015,20 @@ void loadContent(const LumeString& content, const LumeString& url, bool isIntern
         }
     } runner;
     runner.run(g_doc.root);
-    SetWindowTextU(g_mainWnd, (g_doc.title + " - Lume").c_str());
-    SetWindowTextU(g_addressBar, url.c_str());
+    Extensions::runForUrl(displayUrl, isText ? "text" : "htp");
+    if (g_tabIdx == ::g_selectedTab) {
+        SetWindowTextU(g_mainWnd, (g_doc.title + " - Lume").c_str());
+        SetWindowTextU(g_addressBar, url.c_str());
+    }
+    void syncActiveTabState();
+    syncActiveTabState();
     invalidateDOM();
     updateTabTitle(g_tabIdx);
+    HWND hVp = PageViewportGL::getHwnd();
+    if (hVp) {
+        InvalidateRect(hVp, nullptr, FALSE);
+        UpdateWindow(hVp);
+    }
 }
 namespace LCFG {
     struct Config {
@@ -9427,9 +12097,6 @@ void processLCFG(const LumeString& content, const LumeString& lcfgUrl) {
     LumeString loadingHtp = "@page{title:\"Loading App...\";background:\"#09090b\";}@block{align:\"center\";padding:60;margin:20;background:\"#18181b\";border-radius:10;@text{content:\"Downloading required engines/plugins...\";size:22;color:\"#3b82f6\";bold:\"true\";}@br{size:15;}@text{content:\"Please wait.\";size:15;color:\"#a1a1aa\";}}";
     loadContent(loadingHtp, lcfgUrl, true);
     LumeThread::RunAsync([cfg, lcfgUrl]() {
-        for (const auto& purl : cfg.plugins) {
-            Plugins::loadFromNet(purl, lcfgUrl, Script::g_L);
-        }
         LumeString targetUrl = resolveUrl(cfg.mainFile, lcfgUrl);
         LumeString* deferredUrl = new LumeString(targetUrl);
         PostMessage(g_mainWnd, WM_NAVIGATE_DEFERRED, (WPARAM)deferredUrl, 0);
@@ -9438,8 +12105,8 @@ void processLCFG(const LumeString& content, const LumeString& lcfgUrl) {
 void loadFile(const LumeString& fp) {
     LumeString originalUrl = fp;
     LumeString path = fp;
-    if (path.length() > 5 && path.substr(path.length() - 5) == " !raw") path = path.substr(0, path.length() - 5);
-    else if (path.length() > 5 && path.substr(path.length() - 5) == " !htp") path = path.substr(0, path.length() - 5);
+    extractFlag(path, "!raw");
+    extractFlag(path, "!htp");
     if (path.length() > 7 && path.substr(0, 7) == "file://") {
         wchar_t outPathW[MAX_PATH];
         DWORD lenW = MAX_PATH;
@@ -9460,51 +12127,61 @@ void loadFile(const LumeString& fp) {
     loadContent(content, originalUrl);
     setStatus("Loaded: " + path);
 }
+static void navInternal(const LumeString& c, const LumeString& nu) {
+    g_hist.push_back(nu);
+    if (g_hist.size() > 50) {
+        g_hist.erase(g_hist.begin());
+        if (g_histPos > 0) g_histPos--;
+    }
+    g_histPos = (int)g_hist.size() - 1;
+    loadContent(c, nu, true);
+    setStatus("Ready");
+}
 void navigateTo(const LumeString& url) {
     g_currentNavId++;
     int myNavId = g_currentNavId;
     LumeString rawUrl = url;
     LumeString flags = "";
-    if (rawUrl.length() > 5 && rawUrl.substr(rawUrl.length() - 5) == " !raw") {
+    if (extractFlag(rawUrl, "!raw")) {
         flags = " !raw";
-        rawUrl = rawUrl.substr(0, rawUrl.length() - 5);
     }
-    else if (rawUrl.length() > 5 && rawUrl.substr(rawUrl.length() - 5) == " !htp") {
+    else if (extractFlag(rawUrl, "!htp")) {
         flags = " !htp";
-        rawUrl = rawUrl.substr(0, rawUrl.length() - 5);
     }
     LumeString u = resolveUrl(rawUrl, g_curUrl);
     LumeString urlWithFlags = u + flags;
     if (g_histPos >= 0 && g_histPos < (int)g_hist.size() - 1)
         g_hist.resize(g_histPos + 1);
-    auto nav = [&](const LumeString& c, const LumeString& nu) {
-        g_hist.push_back(nu);
-        if (g_hist.size() > 50) {
-            g_hist.erase(g_hist.begin());
-            if (g_histPos > 0) g_histPos--;
+    if (u.find("about:") == 0) {
+        LumeString pageAlias = u.substr(6);
+        if (pageAlias.empty() || pageAlias == "blank") pageAlias = "home";
+        LumeString customPath = Themes::getThemePagePath(pageAlias);
+        if (!customPath.empty()) {
+            LumeString content = fastReadFile(customPath);
+            if (!content.empty()) {
+                navInternal(content, u);
+                return;
+            }
         }
-        g_histPos = (int)g_hist.size() - 1;
-        loadContent(c, nu, true);
-        setStatus("Ready");
-        };
+    }
     if (u == "about:home" || u == "about:blank" || u.empty()) {
-        nav(Pages::home(), "about:home");
+        navInternal(Pages::home(), "about:home");
         return;
     }
     if (u == "about:info") {
-        nav(Pages::about(), u);
+        navInternal(Pages::about(), u);
         return;
     }
     if (u == "about:gldemo") {
-        nav(Pages::glDemo(), u);
+        navInternal(Pages::glDemo(), u);
         return;
     }
     if (u == "about:plugindemo") {
-        nav(Pages::pluginDemo(), u);
+        navInternal(Pages::pluginDemo(), u);
         return;
     }
     if (u == "about:wasm") {
-        nav(Pages::wasmDemo(), u);
+        navInternal(Pages::wasmDemo(), u);
         return;
     }
     if (u.length() > 7 && u.substr(0, 7) == "file://") {
@@ -9514,13 +12191,15 @@ void navigateTo(const LumeString& url) {
         return;
     }
     if (u.find("://") == LumeString::npos) {
-        if (u.length() > 4 && u.substr(u.length() - 4) == ".htp") {
-            if (GetFileAttributesA(u.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                g_hist.push_back("file://" + urlWithFlags);
-                g_histPos = (int)g_hist.size() - 1;
-                loadFile("file://" + urlWithFlags);
-                return;
-            }
+        if (GetFileAttributesA(u.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            g_hist.push_back("file://" + urlWithFlags);
+            g_histPos = (int)g_hist.size() - 1;
+            loadFile("file://" + urlWithFlags);
+            return;
+        }
+        if (u.find("about:") == 0) {
+            loadContent(Pages::error("Page not found in theme or engine", u), urlWithFlags, true);
+            return;
         }
         u = "http://" + u;
         urlWithFlags = u + flags;
@@ -9536,9 +12215,15 @@ void navigateTo(const LumeString& url) {
             pp.url = urlWithFlags;
             pp.navId = myNavId;
             if (ctx) {
-                char ptrStr[64];
-                wsprintfA(ptrStr, "%I64u", (unsigned __int64)ctx);
-                pp.body = ptrStr;
+                if (handler.render_page != NULL) {
+                    char ptrStr[64];
+                    wsprintfA(ptrStr, "%I64u", (unsigned __int64)ctx);
+                    pp.body = ptrStr;
+                }
+                else {
+                    pp.body = (const char*)ctx;
+                    if (handler.free_page) handler.free_page(ctx);
+                }
             }
             else {
                 pp.error = true;
@@ -9549,7 +12234,7 @@ void navigateTo(const LumeString& url) {
                 g_pendingPages.push_back(pp);
             }
             PostMessage(g_mainWnd, WM_PAGE_LOADED, 0, 0);
-            });
+        });
         return;
     }
     if ((u.length() > 7 && u.substr(0, 7) == "http://") || (u.length() > 8 && u.substr(0, 8) == "https://")) {
@@ -9571,8 +12256,7 @@ void navigateTo(const LumeString& url) {
                 g_pendingPages.push_back(pp);
             }
             PostMessage(g_mainWnd, WM_PAGE_LOADED, 0, 0);
-
-            });
+        });
         return;
     }
     loadContent(Pages::error("Unknown protocol", u), urlWithFlags, true);
@@ -9594,7 +12278,7 @@ void histNav(const LumeString& u) {
         auto protoIt = Plugins::g_protocols.find(scheme);
         if (protoIt != Plugins::g_protocols.end()) {
             setStatus("Loading history via plugin...");
-            LumeThread::RunAsync([cleanU, u, myNavId, scheme]() {
+            LumeThread([cleanU, u, myNavId, scheme]() {
                 auto handler = Plugins::g_protocols[scheme];
                 void* ctx = handler.fetch_and_parse(cleanU.c_str());
                 PendingPage pp;
@@ -9602,9 +12286,15 @@ void histNav(const LumeString& u) {
                 pp.navId = myNavId;
                 pp.isHistoryNav = true;
                 if (ctx) {
-                    char ptrStr[64];
-                    sprintf_s(ptrStr, sizeof(ptrStr), "%llu", (unsigned long long)ctx);
-                    pp.body = ptrStr;
+                    if (handler.render_page != NULL) {
+                        char ptrStr[64];
+                        wsprintfA(ptrStr, "%I64u", (unsigned __int64)ctx);
+                        pp.body = ptrStr;
+                    }
+                    else {
+                        pp.body = (const char*)ctx;
+                        if (handler.free_page) handler.free_page(ctx);
+                    }
                 }
                 else {
                     pp.error = true;
@@ -9615,7 +12305,7 @@ void histNav(const LumeString& u) {
                     g_pendingPages.push_back(pp);
                 }
                 PostMessage(g_mainWnd, WM_PAGE_LOADED, 0, 0);
-                });
+            }).detach();
             return;
         }
         setStatus("Loading history...");
@@ -9635,99 +12325,479 @@ void histNav(const LumeString& u) {
                 g_pendingPages.push_back(pp);
             }
             PostMessage(g_mainWnd, WM_PAGE_LOADED, 0, 0);
-            }).detach();
+        }).detach();
     }
 }
-void goBack() { if (g_histPos > 0) { g_histPos--; histNav(g_hist[g_histPos]); } }
-void goFwd() { if (g_histPos < (int)g_hist.size() - 1) { g_histPos++; histNav(g_hist[g_histPos]); } }
+void goBack() {
+    if (g_histPos > 0) {
+        g_histPos--;
+        histNav(g_hist[g_histPos]);
+    }
+}
+void goFwd() {
+    if (g_histPos < (int)g_hist.size() - 1) {
+        g_histPos++;
+        histNav(g_hist[g_histPos]);
+    }
+}
 #define ID_TAB_BASE 4000
 #define ID_NEW_TAB 4100
 HWND g_tabControl = nullptr;
 WNDPROC g_origTabProc = nullptr;
+struct TabContext {
+    int id = 0;
+    LumeString curUrl;
+    HTP::Doc doc;
+    int scrollY = 0;
+    LumeVector<LumeString> history;
+    int histPos = -1;
+    int currentNavId = 0;
+    LumeMap<LumeString, LumeSharedPtr<HTP::Elem>> domIdMap;
+    lua_State* L = nullptr;
+    int keyDownRef = -1;
+    LumeMap<int, int> timerRefs;
+    LumeMap<LumeString, int> canvasClickRefs;
+    LumeMap<LumeString, Bindings::InputState> inputs;
+    LumeMap<LumeString, LumeString> texts;
+    LumeMap<LumeString, int> offsets_y;
+    LumeMap<LumeString, float> shimmer_offsets;
+    LumeMap<LumeString, LumeAction> clicks;
+    LumeMap<LumeString, LumeAction> rightClicks;
+    LumeMap<LumeString, Bindings::SliderState> sliders;
+    LumeMap<LumeString, bool> toggles;
+    LumeString focusId;
+    bool keyPressed[256] = {false};
+    bool keyReleased[256] = {false};
+    LumeMap<LumeString, LumeSharedPtr<GLCanvas::GLView>> views;
+    LumeMap<int, ModernGL::Mesh> meshes;
+    LumeMap<int, GLuint> programs;
+    LumeMap<int, WasmEngine::Instance> wasmInstances;
+    CustomPageHandler* activeCustomEngine = nullptr;
+    CustomProtocolHandler* activeProtocol = nullptr;
+    void* activeCustomPageContext = nullptr;
+    TabContext(int tabId = 0) : id(tabId) {}
+    ~TabContext() {cleanup();}
+    void saveCurrentState() {
+        curUrl = g_curUrl;
+        doc = g_doc;
+        scrollY = g_ren.getScroll();
+        history = g_hist;
+        histPos = g_histPos;
+        currentNavId = g_currentNavId;
+        domIdMap = HTP::g_domIdMap;
+        L = Script::g_L;
+        keyDownRef = Script::g_keyDownRef;
+        timerRefs = Script::g_timerRefs;
+        canvasClickRefs = Script::g_canvasClickRefs;
+        inputs = Bindings::g_inputs;
+        texts = Bindings::g_texts;
+        offsets_y = Bindings::g_offsets_y;
+        shimmer_offsets = Bindings::g_shimmer_offsets;
+        clicks = Bindings::g_clicks;
+        rightClicks = Bindings::g_rightClicks;
+        sliders = Bindings::g_sliders;
+        toggles = Bindings::g_toggles;
+        focusId = Bindings::g_focusId;
+        memcpy(keyPressed, Bindings::g_keyPressed, sizeof(keyPressed));
+        memcpy(keyReleased, Bindings::g_keyReleased, sizeof(keyReleased));
+        views = GLCanvas::g_views;
+        meshes = ModernGL::g_meshes;
+        programs = ModernGL::g_programs;
+        wasmInstances = WasmEngine::instances;
+        activeCustomEngine = Plugins::g_activeCustomEngine;
+        activeProtocol = Plugins::g_activeProtocol;
+        activeCustomPageContext = Plugins::g_activeCustomPageContext;
+    }
+    void restoreState() {
+        g_curUrl = curUrl;
+        g_doc = doc;
+        g_ren.setScroll(scrollY);
+        g_hist = history;
+        g_histPos = histPos;
+        g_currentNavId = currentNavId;
+        HTP::g_domIdMap = domIdMap;
+        Script::g_L = L;
+        Script::g_keyDownRef = keyDownRef;
+        Script::g_timerRefs = timerRefs;
+        Script::g_canvasClickRefs = canvasClickRefs;
+        Bindings::g_inputs = inputs;
+        Bindings::g_texts = texts;
+        Bindings::g_offsets_y = offsets_y;
+        Bindings::g_shimmer_offsets = shimmer_offsets;
+        Bindings::g_clicks = clicks;
+        Bindings::g_rightClicks = rightClicks;
+        Bindings::g_sliders = sliders;
+        Bindings::g_toggles = toggles;
+        Bindings::g_focusId = focusId;
+        memcpy(Bindings::g_keyPressed, keyPressed, sizeof(keyPressed));
+        memcpy(Bindings::g_keyReleased, keyReleased, sizeof(keyReleased));
+        GLCanvas::g_views = views;
+        ModernGL::g_meshes = meshes;
+        ModernGL::g_programs = programs;
+        WasmEngine::instances = wasmInstances;
+        Plugins::g_activeCustomEngine = activeCustomEngine;
+        Plugins::g_activeProtocol = activeProtocol;
+        Plugins::g_activeCustomPageContext = activeCustomPageContext;
+        g_domDirty = true;
+        g_contentDirty = true;
+        g_renderPending = true;
+    }
+    void cleanup() {
+        if (activeCustomEngine && activeCustomPageContext && activeCustomEngine->free_page) {
+            activeCustomEngine->free_page(activeCustomPageContext);
+        }
+        if (activeProtocol && activeCustomPageContext && activeProtocol->free_page) {
+            activeProtocol->free_page(activeCustomPageContext);
+        }
+        activeCustomEngine = nullptr;
+        activeProtocol = nullptr;
+        activeCustomPageContext = nullptr;
+        for (auto& kv : timerRefs) {
+            KillTimer(g_mainWnd, kv.first);
+            if (L) luaL_unref(L, LUA_REGISTRYINDEX, kv.second);
+        }
+        timerRefs.clear();
+        for (auto& kv : canvasClickRefs) {
+            if (L) luaL_unref(L, LUA_REGISTRYINDEX, kv.second);
+        }
+        canvasClickRefs.clear();
+        if (keyDownRef != -1 && L) {
+            luaL_unref(L, LUA_REGISTRYINDEX, keyDownRef);
+            keyDownRef = -1;
+        }
+        if (Script::g_L == L) {
+            Script::g_L = nullptr;
+        }
+        if (L) {
+            lua_close(L);
+            L = nullptr;
+        }
+        if (PageViewportGL::makeCurrent()) {
+            for (auto& kv : views) {
+                auto& v = kv.second;
+                if (v && v->valid) {
+                    if (v->colorTex) glDeleteTextures(1, &v->colorTex);
+                    if (v->depthRbo) glDeleteRenderbuffers(1, &v->depthRbo);
+                    if (v->fbo) glDeleteFramebuffers(1, &v->fbo);
+                    v->valid = false;
+                }
+            }
+            for (auto& kv : meshes) {
+                if (kv.second.vao) glDeleteVertexArrays(1, &kv.second.vao);
+                if (kv.second.vbo) glDeleteBuffers(1, &kv.second.vbo);
+                if (kv.second.ebo) glDeleteBuffers(1, &kv.second.ebo);
+            }
+            for (auto& kv : programs) {
+                if (kv.second && glDeleteProgram) glDeleteProgram(kv.second);
+            }
+            wglMakeCurrent(nullptr, nullptr);
+        }
+        views.clear();
+        meshes.clear();
+        programs.clear();
+        for (auto& kv : wasmInstances) {
+            if (kv.second.runtime) m3_FreeRuntime(kv.second.runtime);
+        }
+        wasmInstances.clear();
+        domIdMap.clear();
+    }
+};
+static LumeVector<TabContext*> g_tabs;
+void Plugins::reboot() {
+    g_onResetCallbacks.clear();
+    g_frameCallbacks.clear();
+    g_scriptEngines.clear();
+    g_protocols.clear();
+    g_customTags.clear();
+    g_customPages.clear();
+    for (size_t i = 0; i < g_tabs.size(); i++) {
+        TabContext* tab = g_tabs[i];
+        if (tab->activeCustomEngine && tab->activeCustomPageContext) {
+            SAFE_PLUGIN_CALL(
+                tab->activeCustomEngine->free_page(tab->activeCustomPageContext),
+                "Crash intercepted in plugin free_page!"
+            );
+        }
+        if (tab->activeProtocol && tab->activeCustomPageContext) {
+            tab->activeProtocol->free_page(tab->activeCustomPageContext);
+        }
+        tab->activeCustomEngine = nullptr;
+        tab->activeProtocol = nullptr;
+        tab->activeCustomPageContext = nullptr;
+    }
+}
+static int g_selectedTabIdx = 0;
+static int g_nextTabId = 1;
+TabContext* g_activeTab = nullptr;
+static int g_tabScrollX = 0;
+static const int MIN_TAB_WIDTH = 140;
+void syncActiveTabState() {
+    if (g_tabIdx >= 0 && g_tabIdx < (int)g_tabs.size() && g_tabs[g_tabIdx]) {
+        g_tabs[g_tabIdx]->saveCurrentState();
+    }
+}
 void updateTabTitle(int idx) {
-    if (idx < 0 || idx >= g_tabCount) return;
+    if (idx < 0 || idx >= (int)g_tabs.size()) return;
     if (idx == g_tabIdx && g_mainWnd) {
-        LumeString title = g_docs[idx].title.empty() ? g_curUrl_arr[idx] : g_docs[idx].title;
+        LumeString title = g_doc.title.empty() ? g_curUrl : g_doc.title;
         if (title.empty()) title = "New Tab";
         SetWindowTextU(g_mainWnd, (title + " - Lume").c_str());
     }
     if (g_mainWnd) InvalidateRect(g_mainWnd, nullptr, FALSE);
 }
 void switchTab(int index) {
-    if (index < 0 || index >= g_tabCount) return;
-    GLCanvas::hideAll();
-    g_selectedTab = index;
+    if (index < 0 || index >= (int)g_tabs.size()) return;
+    if (index == g_tabIdx) return;
+    if (g_tabIdx >= 0 && g_tabIdx < (int)g_tabs.size()) {
+        g_tabs[g_tabIdx]->saveCurrentState();
+    }
+    releaseMouse();
+    if (g_fullscreenCanvas) exitFullscreenCanvas();
     g_tabIdx = index;
-    memset(Bindings::g_keyPressed_arr[index], 0, sizeof(Bindings::g_keyPressed_arr[index]));
-    memset(Bindings::g_keyReleased_arr[index], 0, sizeof(Bindings::g_keyReleased_arr[index]));
-    GLCanvas::showAll();
+    g_selectedTab = index;
+    g_selectedTabIdx = index;
+    g_tabs[index]->restoreState();
+    memset(Bindings::g_keyPressed, 0, sizeof(Bindings::g_keyPressed));
+    memset(Bindings::g_keyReleased, 0, sizeof(Bindings::g_keyReleased));
     if (g_mainWnd) {
         SetWindowTextU(g_addressBar, g_curUrl.c_str());
+        LumeString title = g_doc.title.empty() ? g_curUrl : g_doc.title;
+        if (title.empty()) title = "New Tab";
+        SetWindowTextU(g_mainWnd, (title + " - Lume").c_str());
         invalidateDOM();
         InvalidateRect(g_mainWnd, nullptr, FALSE);
     }
 }
-void createNewTab() {
-    if (g_tabCount >= MAX_LUME_TABS) return;
-    int newIdx = g_tabCount++;
-    switchTab(newIdx);
-    navigateTo("about:home");
+void createNewTab(const LumeString& targetUrl) {
+    if (!g_tabs.empty() && g_tabIdx >= 0 && g_tabIdx < (int)g_tabs.size()) {
+        g_tabs[g_tabIdx]->saveCurrentState();
+    }
+    TabContext* newTab = new TabContext(g_nextTabId++);
+    g_tabs.push_back(newTab);
+    g_tabIdx = (int)g_tabs.size() - 1;
+    g_selectedTab = g_tabIdx;
+    g_selectedTabIdx = g_tabIdx;
+    newTab->restoreState();
+    RECT cr = {};
+    if (g_mainWnd) GetClientRect(g_mainWnd, &cr);
+    int fixedTabW = Themes::g_theme.tab_width;
+    if (fixedTabW < MIN_TAB_WIDTH) fixedTabW = MIN_TAB_WIDTH;
+    int totalRibbonWidth = (int)g_tabs.size() * (fixedTabW + 2) + 32;
+    int visibleTabBarW = cr.right - 54 - 8;
+    if (totalRibbonWidth > visibleTabBarW) {
+        g_tabScrollX = totalRibbonWidth - visibleTabBarW;
+    }
+    else {
+        g_tabScrollX = 0;
+    }
+    navigateTo(targetUrl);
 }
-void closeTab(int idx) {
-    if (g_tabCount <= 1) {
+void closeTab(int index) {
+    if (index < 0 || index >= (int)g_tabs.size()) return;
+    if (g_tabs.size() <= 1) {
         PostQuitMessage(0);
         return;
     }
-    {
-        TabScope scope(idx);
-        Script::reset();
-        GLCanvas::destroyAll();
+    TabContext* tabToClose = g_tabs[index];
+    for (auto& kv : tabToClose->timerRefs) {
+        KillTimer(g_mainWnd, kv.first);
     }
-    {
-        LumeLockGuard<LumeMutex> lock(g_pageMutex);
-        g_pendingPages_arr[idx].clear();
-        g_currentNavId_arr[idx] = -1;
+    tabToClose->timerRefs.clear();
+    MSG msg;
+    while (PeekMessage(&msg, g_mainWnd, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+        if (msg.wParam == IDT_FRAME_PACING) {
+            PostMessage(g_mainWnd, WM_TIMER, IDT_FRAME_PACING, 0);
+            break;
+        }
     }
-    for (int i = idx; i < g_tabCount - 1; i++) {
-        g_docs[i] = static_cast<HTP::Doc&&>(g_docs[i + 1]);
-        g_rens[i] = static_cast<Render::Engine&&>(g_rens[i + 1]);
-        g_hists[i] = static_cast<LumeVector<LumeString>&&>(g_hists[i + 1]);
-        g_histPoss[i] = g_histPoss[i + 1];
-        g_curUrl_arr[i] = g_curUrl_arr[i + 1];
-        g_currentNavId_arr[i] = g_currentNavId_arr[i + 1];
-        g_pendingPages_arr[i] = static_cast<LumeVector<PendingPage>&&>(g_pendingPages_arr[i + 1]);
-        Canvas::g_bufs_arr[i] = static_cast<LumeMap<LumeString, LumeSharedPtr<Canvas::Buf>>&&>(Canvas::g_bufs_arr[i + 1]);
-        GLCanvas::g_views_arr[i] = static_cast<LumeMap<LumeString, LumeSharedPtr<GLCanvas::GLView>>&&>(GLCanvas::g_views_arr[i + 1]);
-        Plugins::g_activeProtocol_arr[i] = Plugins::g_activeProtocol_arr[i + 1];
-        Plugins::g_activeCustomEngine_arr[i] = Plugins::g_activeCustomEngine_arr[i + 1];
-        Plugins::g_activeCustomPageContext_arr[i] = Plugins::g_activeCustomPageContext_arr[i + 1];
-        Bindings::g_inputs_arr[i] = static_cast<LumeMap<LumeString, Bindings::InputState>&&>(Bindings::g_inputs_arr[i + 1]);
-        Bindings::g_texts_arr[i] = static_cast<LumeMap<LumeString, LumeString>&&>(Bindings::g_texts_arr[i + 1]);
-        Bindings::g_clicks_arr[i] = static_cast<LumeMap<LumeString, LumeAction>&&>(Bindings::g_clicks_arr[i + 1]);
-        Bindings::g_focusId_arr[i] = Bindings::g_focusId_arr[i + 1];
-        Script::g_timerRefs_arr[i] = static_cast<LumeMap<int, int>&&>(Script::g_timerRefs_arr[i + 1]);
-        Script::g_canvasClickRefs_arr[i] = static_cast<LumeMap<LumeString, int>&&>(Script::g_canvasClickRefs_arr[i + 1]);
-        Script::g_L_arr[i] = Script::g_L_arr[i + 1];
-        WasmEngine::instances_arr[i] = static_cast<LumeMap<int, WasmEngine::Instance>&&>(WasmEngine::instances_arr[i + 1]);
-        ModernGL::g_meshes_arr[i] = static_cast<LumeMap<int, ModernGL::Mesh>&&>(ModernGL::g_meshes_arr[i + 1]);
-        ModernGL::g_programs_arr[i] = static_cast<LumeMap<int, GLuint>&&>(ModernGL::g_programs_arr[i + 1]);
-        HTP::g_domIdMap_arr[i] = static_cast<LumeMap<LumeString, LumeSharedPtr<HTP::Elem>>&&>(HTP::g_domIdMap_arr[i + 1]);
+    bool closingActive = (index == g_tabIdx);
+    g_tabs.erase(g_tabs.begin() + index);
+    delete tabToClose;
+    if (closingActive) {
+        if (g_tabIdx >= (int)g_tabs.size()) {
+            g_tabIdx = (int)g_tabs.size() - 1;
+        }
+        g_selectedTab = g_tabIdx;
+        g_selectedTabIdx = g_tabIdx;
+        g_tabs[g_tabIdx]->restoreState();
     }
-    int lastSlot = g_tabCount - 1;
-    g_currentNavId_arr[lastSlot] = 0;
-    Script::g_L_arr[lastSlot] = nullptr;
-    Script::g_timerRefs_arr[lastSlot].clear();
-    Script::g_canvasClickRefs_arr[lastSlot].clear();
-    ModernGL::g_meshes_arr[lastSlot].clear();
-    ModernGL::g_programs_arr[lastSlot].clear();
-    Canvas::g_bufs_arr[lastSlot].clear();
-    g_docs[lastSlot] = HTP::Doc();
-    g_curUrl_arr[lastSlot] = "";
-    g_hists[lastSlot].clear();
-    g_histPoss[lastSlot] = -1;
-    g_tabCount--;
-    if (g_tabIdx >= g_tabCount) g_tabIdx = g_tabCount - 1;
-    switchTab(g_tabIdx);
+    else {
+        if (index < g_tabIdx) {
+            g_tabIdx--;
+            g_selectedTab = g_tabIdx;
+            g_selectedTabIdx = g_tabIdx;
+        }
+    }
+    memset(Bindings::g_keyPressed, 0, sizeof(Bindings::g_keyPressed));
+    memset(Bindings::g_keyReleased, 0, sizeof(Bindings::g_keyReleased));
+    if (g_mainWnd) {
+        SetWindowTextU(g_addressBar, g_curUrl.c_str());
+        LumeString title = g_doc.title.empty() ? g_curUrl : g_doc.title;
+        if (title.empty()) title = "New Tab";
+        SetWindowTextU(g_mainWnd, (title + " - Lume").c_str());
+        invalidateDOM();
+        InvalidateRect(g_mainWnd, nullptr, FALSE);
+    }
+}
+namespace PageViewportGL {
+    static HWND  s_hwnd = nullptr;
+    static HDC   s_hdc = nullptr;
+    static HGLRC s_hglrc = nullptr;
+    static int   s_w = 0, s_h = 0;
+    static const wchar_t* kViewportClassName = L"LumePageViewportGL";
+    inline bool makeCurrent() {
+        if (!s_hdc || !s_hglrc) return false;
+        return wglMakeCurrent(s_hdc, s_hglrc) == TRUE;
+    }
+    inline void swap() {
+        if (s_hdc) SwapBuffers(s_hdc);
+        wglMakeCurrent(nullptr, nullptr);
+    }
+    inline void renderPageGL() {
+        if (!makeCurrent()) return;
+        int w = s_w;
+        int h = s_h;
+        if (w <= 0 || h <= 0) {
+            wglMakeCurrent(nullptr, nullptr);
+            return;
+        }
+        if (Plugins::g_activeCustomEngine && Plugins::g_activeCustomPageContext && Plugins::g_activeCustomEngine->render_page) {
+            Plugins::g_activeCustomEngine->render_page(Plugins::g_activeCustomPageContext, s_hdc, w, h, g_ren.getScroll());
+            swap();
+            return;
+        }
+        if (g_domDirty || g_ren.lastW != w) {
+            HDC screenDC = GetDC(s_hwnd);
+            g_ren.updateLayout(screenDC, w, g_doc);
+            ReleaseDC(s_hwnd, screenDC);
+            g_domDirty = false;
+        }
+        g_ren.drawToScreen(nullptr, w, h);
+        swap();
+    }
+    static LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hwnd, &ps);
+            renderPageGL();
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            int offsetY = g_fullscreenCanvas ? 0 : TOOLBAR_H;
+            SendMessage(g_mainWnd, msg, wp, MAKELPARAM(pt.x, pt.y + offsetY));
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            if (HTP::HTPStyle::g_hoveredElem || HTP::HTPStyle::g_activeElem) {
+                HTP::HTPStyle::g_hoveredElem = nullptr;
+                HTP::HTPStyle::g_activeElem = nullptr;
+                invalidateDOM();
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            int offsetY = g_fullscreenCanvas ? 0 : TOOLBAR_H;
+            SendMessage(g_mainWnd, msg, wp, MAKELPARAM(pt.x, pt.y + offsetY));
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            SendMessage(g_mainWnd, WM_MOUSEWHEEL, wp, lp);
+            return 0;
+        case WM_SETFOCUS:
+            if (g_mainWnd) SetFocus(g_mainWnd);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    inline bool init(HWND hParent, HINSTANCE hInst) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = ViewportWndProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = kViewportClassName;
+        RegisterClassExW(&wc);
+
+        s_hwnd = CreateWindowExW(0, kViewportClassName, L"",
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VISIBLE,
+            0, TOOLBAR_H, 100, 100, hParent, nullptr, hInst, nullptr);
+        if (!s_hwnd) return false;
+        s_hdc = GetDC(s_hwnd);
+        PIXELFORMATDESCRIPTOR pfd = {};
+        pfd.nSize = sizeof(pfd);
+        pfd.nVersion = 1;
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        pfd.iPixelType = PFD_TYPE_RGBA;
+        pfd.cColorBits = 32;
+        pfd.cDepthBits = 24;
+        pfd.cStencilBits = 8;
+        int pf = ChoosePixelFormat(s_hdc, &pfd);
+        SetPixelFormat(s_hdc, pf, &pfd);
+        HGLRC tempRC = wglCreateContext(s_hdc);
+        wglMakeCurrent(s_hdc, tempRC);
+        if (wglCreateContextAttribsARB) {
+            int attribs[] = {
+                WGL_CONTEXT_MAJOR_VERSION_ARB, 3,
+                WGL_CONTEXT_MINOR_VERSION_ARB, 3,
+                WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+                0
+            };
+            s_hglrc = wglCreateContextAttribsARB(s_hdc, nullptr, attribs);
+        }
+        if (!s_hglrc) s_hglrc = tempRC;
+        else {
+            wglMakeCurrent(nullptr, nullptr);
+            wglDeleteContext(tempRC);
+        }
+        wglMakeCurrent(nullptr, nullptr);
+        return (s_hglrc != nullptr);
+    }
+    inline void resize(int w, int h) {
+        s_w = w;
+        s_h = h;
+        if (s_hwnd) {
+            int topY = g_fullscreenCanvas ? 0 : TOOLBAR_H;
+            MoveWindow(s_hwnd, 0, topY, w, h, TRUE);
+        }
+    }
+    inline void shutdown() {
+        if (s_hglrc) {
+            wglMakeCurrent(nullptr, nullptr);
+            wglDeleteContext(s_hglrc);
+            s_hglrc = nullptr;
+        }
+        if (s_hdc && s_hwnd) {
+            ReleaseDC(s_hwnd, s_hdc);
+            s_hdc = nullptr;
+        }
+        if (s_hwnd) {
+            DestroyWindow(s_hwnd);
+            s_hwnd = nullptr;
+        }
+    }
+    inline HWND getHwnd() {
+        return s_hwnd;
+    }
+    inline HDC getDC() {
+        return s_hdc;
+    }
+}
+void cleanupBackbuffer() {
+    PageViewportGL::shutdown();
 }
 WNDPROC g_origAddr = 0;
 LRESULT CALLBACK AddrProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -9741,11 +12811,56 @@ LRESULT CALLBACK AddrProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return CallWindowProcW(g_origAddr, h, m, w, l);
 }
 #define IDM_CONSOLE 1099
+#define IDM_CONSOLE_CLEAR 6001
+#define IDM_EDIT_UNDO 6002
+#define IDM_EDIT_CUT 6003
+#define IDM_EDIT_COPY 6004
+#define IDM_EDIT_PASTE 6005
+#define IDM_EDIT_DELETE 6006
+#define IDM_EDIT_SELECTALL 6007
+#define IDM_EDIT_RTL 6008
+#define IDM_EDIT_SHOWUNICODE 6009
+#define IDM_UNICODE_BASE 6100
 static LumeVector<LumeString> g_consoleLogs;
+static LumeVector<LumeString> g_consoleHistory;
+static int g_consoleHistoryIdx = -1;
 static HWND g_consoleWnd = nullptr;
 static HWND g_consoleEdit = nullptr;
+static HWND g_consoleInput = nullptr;
 static WNDPROC g_origConsoleEditProc = nullptr;
+static WNDPROC g_origConsoleInputProc = nullptr;
 static HBRUSH g_hBrConsoleBg = nullptr;
+static HBRUSH g_hBrConsoleInputBg = nullptr;
+static bool g_showUnicodeChars = false;
+struct UnicodeControlDef {
+    const wchar_t* menuText;
+    const wchar_t* charCode;
+};
+static const UnicodeControlDef g_unicodeChars[] = {
+    {L"LRM\tLeft-to-right mark", L"\x200E"},
+    {L"RLM\tRight-to-left mark", L"\x200F"},
+    {L"ZWJ\tZero width joiner", L"\x200D"},
+    {L"ZWNJ\tZero width non-joiner", L"\x200C"},
+    {L"LRE\tStart of left-to-right embedding", L"\x202A"},
+    {L"RLE\tStart of right-to-left embedding", L"\x202B"},
+    {L"LRO\tStart of left-to-right override", L"\x202D"},
+    {L"RLO\tStart of right-to-left override", L"\x202E"},
+    {L"PDF\tPop directional formatting", L"\x202C"},
+    {L"NADS\tActivate national digit shapes", L"\x206E"},
+    {L"NODS\tDeactivate national digit shapes", L"\x206F"},
+    {L"ASS\tActivate symmetric swapping", L"\x206A"},
+    {L"ISS\tDeactivate symmetric swapping", L"\x206B"},
+    {L"IAFS\tInhibit Arabic form shaping", L"\x206C"},
+    {L"AAFS\tActivate Arabic form shaping", L"\x206D"},
+    {L"RS\tRecord Separator (Block separator)", L"\x001E"},
+    {L"US\tUnit Separator (Segment separator)", L"\x001F"}
+};
+static void stripMenuGutter(HMENU hMenu) {
+    MENUINFO mi = { sizeof(mi) };
+    mi.fMask = MIM_STYLE;
+    mi.dwStyle = MNS_NOCHECK;
+    SetMenuInfo(hMenu, &mi);
+}
 LRESULT CALLBACK ConsoleEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN) {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -9758,7 +12873,172 @@ LRESULT CALLBACK ConsoleEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
     }
+    else if (msg == WM_CONTEXTMENU) {
+        HMENU hMenu = CreatePopupMenu();
+        stripMenuGutter(hMenu);
+        AppendMenuW(hMenu, MF_STRING, IDM_EDIT_COPY, L"Copy\tCtrl+C");
+        AppendMenuW(hMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select all\tCtrl+A");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        UINT rtlFlag = (exStyle & WS_EX_RTLREADING) ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(hMenu, MF_STRING | rtlFlag, IDM_EDIT_RTL, L"Right to left reading order");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hMenu, MF_STRING, IDM_CONSOLE_CLEAR, L"Clear Console");
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.x == -1 && pt.y == -1) {
+            RECT r; GetWindowRect(hwnd, &r);
+            pt.x = r.left + 15; pt.y = r.top + 15;
+        }
+        int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, NULL);
+        DestroyMenu(hMenu);
+
+        if (cmd == IDM_CONSOLE_CLEAR) {
+            g_consoleLogs.clear();
+            SetWindowTextW(hwnd, L"");
+        }
+        else if (cmd == IDM_EDIT_COPY) {
+            SendMessage(hwnd, WM_COPY, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_SELECTALL) {
+            SendMessage(hwnd, EM_SETSEL, 0, -1);
+        }
+        else if (cmd == IDM_EDIT_RTL) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle ^ WS_EX_RTLREADING);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
     return CallWindowProcW(g_origConsoleEditProc, hwnd, msg, wp, lp);
+}
+LRESULT CALLBACK ConsoleInputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == VK_RETURN) {
+            if (shift || ctrl) {
+                SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)L"\r\n");
+                return 0;
+            }
+            int len = GetWindowTextLengthW(hwnd);
+            if (len > 0) {
+                wchar_t* wbuf = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (len + 1) * sizeof(wchar_t));
+                if (wbuf) {
+                    GetWindowTextW(hwnd, wbuf, len + 1);
+                    LumeString cmd = wstring_to_utf8(wbuf);
+                    HeapFree(GetProcessHeap(), 0, wbuf);
+
+                    if (!cmd.empty()) {
+                        g_consoleHistory.push_back(cmd);
+                        g_consoleHistoryIdx = (int)g_consoleHistory.size();
+
+                        consoleLog(LumeString("> ") + cmd);
+                        Script::exec(cmd.c_str());
+                        SetWindowTextW(hwnd, L"");
+                    }
+                }
+            }
+            return 0;
+        }
+        else if (wp == VK_UP && (ctrl || GetWindowTextLengthW(hwnd) == 0)) {
+            if (!g_consoleHistory.empty()) {
+                if (g_consoleHistoryIdx > 0) g_consoleHistoryIdx--;
+                else g_consoleHistoryIdx = 0;
+
+                LumeWString wcmd = utf8_to_wstring(g_consoleHistory[g_consoleHistoryIdx]);
+                SetWindowTextW(hwnd, wcmd.c_str());
+                SendMessageW(hwnd, EM_SETSEL, (WPARAM)wcmd.length(), (LPARAM)wcmd.length());
+            }
+            return 0;
+        }
+        else if (wp == VK_DOWN && (ctrl || GetWindowTextLengthW(hwnd) == 0)) {
+            if (!g_consoleHistory.empty()) {
+                if (g_consoleHistoryIdx < (int)g_consoleHistory.size() - 1) {
+                    g_consoleHistoryIdx++;
+                    LumeWString wcmd = utf8_to_wstring(g_consoleHistory[g_consoleHistoryIdx]);
+                    SetWindowTextW(hwnd, wcmd.c_str());
+                    SendMessageW(hwnd, EM_SETSEL, (WPARAM)wcmd.length(), (LPARAM)wcmd.length());
+                }
+                else {
+                    g_consoleHistoryIdx = (int)g_consoleHistory.size();
+                    SetWindowTextW(hwnd, L"");
+                }
+            }
+            return 0;
+        }
+    }
+    else if (msg == WM_CHAR && wp == VK_RETURN) {
+        return 0;
+    }
+    else if (msg == WM_CONTEXTMENU) {
+        HMENU hMenu = CreatePopupMenu();
+        DWORD sStart = 0, sEnd = 0;
+        SendMessageW(hwnd, EM_GETSEL, (WPARAM)&sStart, (LPARAM)&sEnd);
+        bool hasSel = (sStart != sEnd);
+        bool canUndo = (SendMessageW(hwnd, EM_CANUNDO, 0, 0) != 0);
+        AppendMenuW(hMenu, MF_STRING | (canUndo ? 0 : MF_GRAYED), IDM_EDIT_UNDO, L"Undo\tCtrl+Z");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hMenu, MF_STRING | (hasSel ? 0 : MF_GRAYED), IDM_EDIT_CUT, L"Cut\tCtrl+X");
+        AppendMenuW(hMenu, MF_STRING | (hasSel ? 0 : MF_GRAYED), IDM_EDIT_COPY, L"Copy\tCtrl+C");
+        AppendMenuW(hMenu, MF_STRING | (IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), IDM_EDIT_PASTE, L"Paste\tCtrl+V");
+        AppendMenuW(hMenu, MF_STRING | (hasSel ? 0 : MF_GRAYED), IDM_EDIT_DELETE, L"Delete");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select all\tCtrl+A");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        UINT rtlFlag = (exStyle & WS_EX_RTLREADING) ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(hMenu, MF_STRING | rtlFlag, IDM_EDIT_RTL, L"Right to left reading order");
+        AppendMenuW(hMenu, MF_STRING | (g_showUnicodeChars ? MF_CHECKED : MF_UNCHECKED), IDM_EDIT_SHOWUNICODE, L"Show Unicode control characters");
+        HMENU hSubUnicode = CreatePopupMenu();
+        for (int i = 0; i < 17; i++) {
+            AppendMenuW(hSubUnicode, MF_STRING, IDM_UNICODE_BASE + i, g_unicodeChars[i].menuText);
+        }
+        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSubUnicode, L"Insert Unicode control character");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hMenu, MF_STRING, IDM_CONSOLE_CLEAR, L"Clear Console");
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.x == -1 && pt.y == -1) {
+            RECT r; GetWindowRect(hwnd, &r);
+            pt.x = r.left + 15; pt.y = r.top + 15;
+        }
+        int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, NULL);
+        DestroyMenu(hMenu);
+
+        if (cmd == IDM_CONSOLE_CLEAR) {
+            g_consoleLogs.clear();
+            if (g_consoleEdit) SetWindowTextW(g_consoleEdit, L"");
+        }
+        else if (cmd == IDM_EDIT_UNDO) {
+            SendMessageW(hwnd, WM_UNDO, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_CUT) {
+            SendMessageW(hwnd, WM_CUT, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_COPY) {
+            SendMessageW(hwnd, WM_COPY, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_PASTE) {
+            SendMessageW(hwnd, WM_PASTE, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_DELETE) {
+            SendMessageW(hwnd, WM_CLEAR, 0, 0);
+        }
+        else if (cmd == IDM_EDIT_SELECTALL) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        }
+        else if (cmd == IDM_EDIT_RTL) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle ^ WS_EX_RTLREADING);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        else if (cmd == IDM_EDIT_SHOWUNICODE) {
+            g_showUnicodeChars = !g_showUnicodeChars;
+        }
+        else if (cmd >= IDM_UNICODE_BASE && cmd < IDM_UNICODE_BASE + 17) {
+            int uIdx = cmd - IDM_UNICODE_BASE;
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)g_unicodeChars[uIdx].charCode);
+        }
+        return 0;
+    }
+    return CallWindowProcW(g_origConsoleInputProc, hwnd, msg, wp, lp);
 }
 void updateConsoleUI() {
     if (!g_consoleEdit) return;
@@ -9786,14 +13066,26 @@ void consoleLog(const LumeString& text) {
 }
 LRESULT CALLBACK ConsoleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_SIZE:
-        if (g_consoleEdit) {
-            MoveWindow(g_consoleEdit, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+    case WM_SIZE: {
+        int w = LOWORD(lp);
+        int h = HIWORD(lp);
+        const int inputH = 72;
+        if (g_consoleEdit && g_consoleInput) {
+            MoveWindow(g_consoleEdit, 0, 0, w, h - inputH - 2, TRUE);
+            MoveWindow(g_consoleInput, 0, h - inputH, w, inputH, TRUE);
         }
         return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wp;
+        HWND hTarget = (HWND)lp;
+        if (hTarget == g_consoleInput) {
+            SetTextColor(hdc, RGB(56, 189, 248));
+            SetBkColor(hdc, RGB(22, 22, 34));
+            if (!g_hBrConsoleInputBg) g_hBrConsoleInputBg = CreateSolidBrush(RGB(22, 22, 34));
+            return (LRESULT)g_hBrConsoleInputBg;
+        }
         SetTextColor(hdc, RGB(220, 225, 235));
         SetBkColor(hdc, RGB(14, 14, 22));
         if (!g_hBrConsoleBg) g_hBrConsoleBg = CreateSolidBrush(RGB(14, 14, 22));
@@ -9815,33 +13107,34 @@ void openConsoleWindow() {
         wc.hbrBackground = CreateSolidBrush(RGB(14, 14, 22));
         wc.lpszClassName = L"LumeConsoleClass";
         RegisterClassExW(&wc);
-        g_consoleWnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            L"LumeConsoleClass", L"Lume Console",
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT, 680, 420,
-            g_mainWnd, nullptr, GetModuleHandle(nullptr), nullptr
-        );
-        HFONT f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
-        g_consoleEdit = CreateWindowExW(
-            0, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
-            0, 0, 680, 420,
-            g_consoleWnd, nullptr, GetModuleHandle(nullptr), nullptr
-        );
-        SendMessage(g_consoleEdit, WM_SETFONT, (WPARAM)f, 1);
+        g_consoleWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"LumeConsoleClass", L"Lume Console", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 740, 500, g_mainWnd, nullptr, GetModuleHandle(nullptr), nullptr);
+        if (!g_consoleFont) {
+            g_consoleFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+        }
+        g_consoleEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 0, 0, 740, 420, g_consoleWnd, nullptr, GetModuleHandle(nullptr), nullptr);
+        SendMessageW(g_consoleEdit, WM_SETFONT, (WPARAM)g_consoleFont, 1);
         g_origConsoleEditProc = (WNDPROC)SetWindowLongPtrW(g_consoleEdit, GWLP_WNDPROC, (LONG_PTR)ConsoleEditProc);
+        g_consoleInput = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 0, 424, 740, 72, g_consoleWnd, nullptr, GetModuleHandle(nullptr), nullptr);
+        SendMessageW(g_consoleInput, WM_SETFONT, (WPARAM)g_consoleFont, 1);
+        g_origConsoleInputProc = (WNDPROC)SetWindowLongPtrW(g_consoleInput, GWLP_WNDPROC, (LONG_PTR)ConsoleInputProc);
     }
     updateConsoleUI();
     ShowWindow(g_consoleWnd, SW_SHOW);
     SetForegroundWindow(g_consoleWnd);
+    if (g_consoleInput) SetFocus(g_consoleInput);
 }
+struct ThemedMenuItem {
+    LumeWString text;
+    bool isSubmenu = false;
+    bool isSeparator = false;
+};
 LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     static bool g_draggingInput = false;
     static HWND s_lastHoveredBtn = nullptr;
     switch (msg) {
     case WM_CREATE: {
-        HFONT uf = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        PageViewportGL::init(hw, GetModuleHandle(nullptr));
+        g_uiFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         CreateWindowW(L"BUTTON", L"<", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 4, 34, 30, 24, hw, (HMENU)ID_BACK, 0, 0);
         CreateWindowW(L"BUTTON", L">", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 38, 34, 30, 24, hw, (HMENU)ID_FWD, 0, 0);
         CreateWindowW(L"BUTTON", L"R", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 72, 34, 30, 24, hw, (HMENU)ID_REF, 0, 0);
@@ -9849,22 +13142,23 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowW(L"BUTTON", L"Go", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 40, 24, hw, (HMENU)ID_GO, 0, 0);
         g_menuBtn = CreateWindowW(L"BUTTON", L"\x2630", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 30, 24, hw, (HMENU)ID_MENU_BTN, 0, 0);
         g_statusBar = CreateWindowW(L"STATIC", L"Ready", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 800, STATUS_H, hw, 0, 0, 0);
-        SendMessage(g_addressBar, WM_SETFONT, (WPARAM)uf, 1);
-        SendMessage(g_statusBar, WM_SETFONT, (WPARAM)uf, 1);
-        SendMessage(g_menuBtn, WM_SETFONT, (WPARAM)uf, 1);
+        SendMessage(g_addressBar, WM_SETFONT, (WPARAM)g_uiFont, 1);
+        SendMessage(g_statusBar, WM_SETFONT, (WPARAM)g_uiFont, 1);
+        SendMessage(g_menuBtn, WM_SETFONT, (WPARAM)g_uiFont, 1);
         g_origAddr = (WNDPROC)SetWindowLongPtrW(g_addressBar, GWLP_WNDPROC, (LONG_PTR)AddrProc);
         SetTimer(hw, IDT_FRAME_PACING, 16, NULL);
         navigateTo("about:home");
         return 0;
     }
     case WM_SIZE: {
+        int w = LOWORD(lp), h = HIWORD(lp);
         if (g_fullscreenCanvas) {
+            PageViewportGL::resize(w, h);
             GLCanvas::moveToFullscreen(g_fullscreenCanvasId);
             g_contentDirty = true;
             InvalidateRect(hw, nullptr, FALSE);
             return 0;
         }
-        int w = LOWORD(lp), h = HIWORD(lp);
         int btnW = 24;
         int tabW = w - btnW - 4;
         int menuW = 30, goW = 40, pad = 4;
@@ -9884,6 +13178,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (gb) MoveWindow(gb, goX, 34, goW, 24, TRUE);
         MoveWindow(g_menuBtn, menuX, 34, menuW, 24, TRUE);
         MoveWindow(g_statusBar, 0, h - STATUS_H, w, STATUS_H, TRUE);
+        PageViewportGL::resize(w, h - TOOLBAR_H - STATUS_H);
         g_contentDirty = true;
         InvalidateRect(hw, nullptr, FALSE);
         return 0;
@@ -9938,130 +13233,131 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                     DeleteObject(brAddrBox);
                     DeleteObject(pnAddrBox);
                 }
-                int tabW = Themes::g_theme.tab_width;
-                if (tabW < 60) tabW = 60;
-                if (tabW > 250) tabW = 250;
-                int curX = 4;
                 POINT ptCursor;
                 GetCursorPos(&ptCursor);
                 ScreenToClient(hw, &ptCursor);
                 HFONT hFont = FontCache::get(Themes::g_theme.font_size, isWin95, false, Themes::g_theme.font_name.c_str());
                 HFONT oldFont = (HFONT)SelectObject(memDC, hFont);
                 SetBkMode(memDC, TRANSPARENT);
-                for (int i = 0; i < g_tabCount; i++) {
-                    RECT rcTab = {curX, 3, curX + tabW, 29};
-                    bool isActive = (i == g_tabIdx);
-                    bool isHover = (PtInRect(&rcTab, ptCursor) && !isActive);
-                    HTP::Color bgCol = isActive ? Themes::g_theme.tab_active_bg : (isHover ? Themes::g_theme.tab_hover_bg : Themes::g_theme.tab_inactive_bg);
-                    HBRUSH bTab = CreateSolidBrush(bgCol.cr());
-                    if (isWin95) {
-                        FillRect(memDC, &rcTab, bTab);
-                        DrawEdge(memDC, &rcTab, isActive ? EDGE_RAISED : BDR_RAISEDINNER, BF_TOP | BF_LEFT | BF_RIGHT);
+                int tabCount = (int)g_tabs.size();
+                int fixedTabW = Themes::g_theme.tab_width;
+                if (fixedTabW < MIN_TAB_WIDTH) fixedTabW = MIN_TAB_WIDTH;
+                int totalRibbonWidth = tabCount * (fixedTabW + 2) + 32;
+                int navArrowsW = 0;
+                bool needScroll = (totalRibbonWidth > (w - 20));
+                if (needScroll) {
+                    navArrowsW = 54;
+                }
+                int visibleTabBarW = w - navArrowsW - 8;
+                if (visibleTabBarW < 100) visibleTabBarW = 100;
+                int maxScroll = totalRibbonWidth - visibleTabBarW;
+                if (maxScroll < 0) maxScroll = 0;
+                if (g_tabScrollX > maxScroll) g_tabScrollX = maxScroll;
+                if (g_tabScrollX < 0) g_tabScrollX = 0;
+                int saveDCState = SaveDC(memDC);
+                IntersectClipRect(memDC, 4, 0, visibleTabBarW, 29);
+                int curX = 4 - g_tabScrollX;
+                for (int i = 0; i < tabCount; i++) {
+                    RECT rcTab = {curX, 3, curX + fixedTabW, 29};
+                    if (rcTab.right >= 0 && rcTab.left <= visibleTabBarW) {
+                        bool isActive = (i == g_selectedTabIdx);
+                        bool isHover = (PtInRect(&rcTab, ptCursor) && !isActive);
+                        HTP::Color bgCol = isActive ? Themes::g_theme.tab_active_bg : (isHover ? Themes::g_theme.tab_hover_bg : Themes::g_theme.tab_inactive_bg);
+                        HBRUSH bTab = CreateSolidBrush(bgCol.cr());
+                        if (isWin95) {
+                            FillRect(memDC, &rcTab, bTab);
+                            DrawEdge(memDC, &rcTab, isActive ? EDGE_RAISED : BDR_RAISEDINNER, BF_TOP | BF_LEFT | BF_RIGHT);
+                        }
+                        else {
+                            HTP::Color borderCol = isActive ? Themes::g_theme.tab_active_border : Themes::g_theme.tab_border;
+                            HPEN pTab = CreatePen(PS_SOLID, 1, borderCol.cr());
+                            auto ob = SelectObject(memDC, bTab);
+                            auto op = SelectObject(memDC, pTab);
+                            RoundRect(memDC, rcTab.left, rcTab.top, rcTab.right, rcTab.bottom + 4, Themes::g_theme.tab_radius, Themes::g_theme.tab_radius);
+                            SelectObject(memDC, ob);
+                            SelectObject(memDC, op);
+                            DeleteObject(pTab);
+                        }
+                        DeleteObject(bTab);
+                        RECT rcText = { rcTab.left + 8, rcTab.top, rcTab.right - 24, rcTab.bottom };
+                        TabContext* tab = g_tabs[i];
+                        LumeString title = tab->doc.title.empty() ? tab->curUrl : tab->doc.title;
+                        if (title.empty()) title = "New Tab";
+                        LumeWString wtitle = utf8_to_wstring(title);
+                        SetTextColor(memDC, isActive ? Themes::g_theme.tab_active_text.cr() : Themes::g_theme.tab_inactive_text.cr());
+                        DrawTextW(memDC, wtitle.c_str(), -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        RECT rcClose = {rcTab.right - 20, rcTab.top + 5, rcTab.right - 4, rcTab.bottom - 5};
+                        bool isCloseHover = PtInRect(&rcClose, ptCursor);
+                        if (isCloseHover) {
+                            HBRUSH hBrCircle = CreateSolidBrush(Themes::g_theme.tab_close_bg_hover.cr());
+                            HPEN hPnCircle = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_close_bg_hover.cr());
+                            auto ob = SelectObject(memDC, hBrCircle);
+                            auto op = SelectObject(memDC, hPnCircle);
+                            RoundRect(memDC, rcClose.left, rcClose.top, rcClose.right, rcClose.bottom, 4, 4);
+                            SelectObject(memDC, ob);
+                            SelectObject(memDC, op);
+                            DeleteObject(hBrCircle);
+                            DeleteObject(hPnCircle);
+                            SetTextColor(memDC, Themes::g_theme.tab_close_hover.cr());
+                        }
+                        else {
+                            SetTextColor(memDC, Themes::g_theme.tab_inactive_text.cr());
+                        }
+                        DrawTextW(memDC, L"\x00D7", 1, &rcClose, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
-                    else {
-                        HTP::Color borderCol = isActive ? Themes::g_theme.tab_active_border : Themes::g_theme.tab_border;
-                        HPEN pTab = CreatePen(PS_SOLID, 1, borderCol.cr());
-                        auto ob = SelectObject(memDC, bTab);
-                        auto op = SelectObject(memDC, pTab);
-                        RoundRect(memDC, rcTab.left, rcTab.top, rcTab.right, rcTab.bottom + 4, Themes::g_theme.tab_radius, Themes::g_theme.tab_radius);
-                        SelectObject(memDC, ob);
-                        SelectObject(memDC, op);
-                        DeleteObject(pTab);
-                    }
-                    DeleteObject(bTab);
-                    RECT rcText = { rcTab.left + 8, rcTab.top, rcTab.right - 24, rcTab.bottom };
-                    LumeString title = g_docs[i].title.empty() ? g_curUrl_arr[i] : g_docs[i].title;
-                    if (title.empty()) title = "New Tab";
-                    LumeWString wtitle = utf8_to_wstring(title);
-                    SetTextColor(memDC, isActive ? Themes::g_theme.tab_active_text.cr() : Themes::g_theme.tab_inactive_text.cr());
-                    DrawTextW(memDC, wtitle.c_str(), -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    RECT rcClose = {rcTab.right - 20, rcTab.top + 4, rcTab.right - 6, rcTab.bottom - 4};
-                    bool isCloseHover = PtInRect(&rcClose, ptCursor);
-                    if (isCloseHover) {
-                        HBRUSH hBrCircle = CreateSolidBrush(Themes::g_theme.tab_close_bg_hover.cr());
-                        HPEN hPnCircle = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_close_bg_hover.cr());
-                        auto ob = SelectObject(memDC, hBrCircle);
-                        auto op = SelectObject(memDC, hPnCircle);
-                        RoundRect(memDC, rcClose.left, rcClose.top, rcClose.right, rcClose.bottom, 4, 4);
-                        SelectObject(memDC, ob);
-                        SelectObject(memDC, op);
-                        DeleteObject(hBrCircle);
-                        DeleteObject(hPnCircle);
-                        SetTextColor(memDC, Themes::g_theme.tab_close_hover.cr());
-                    }
-                    else {
-                        SetTextColor(memDC, Themes::g_theme.tab_inactive_text.cr());
-                    }
-                    DrawTextW(memDC, L"\x00D7", 1, &rcClose, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    curX += tabW + 2;
+                    curX += fixedTabW + 2;
                 }
                 RECT rcNewBtn = {curX + 2, 4, curX + 26, 26};
-                bool isNewHover = PtInRect(&rcNewBtn, ptCursor);
-                HBRUSH brNew = CreateSolidBrush(isNewHover ? Themes::g_theme.tab_hover_bg.cr() : Themes::g_theme.tab_bar_bg.cr());
-                if (isWin95) {
-                    FillRect(memDC, &rcNewBtn, brNew);
-                    DrawEdge(memDC, &rcNewBtn, isNewHover ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
-                }
-                else {
+                if (rcNewBtn.right >= 0 && rcNewBtn.left <= visibleTabBarW) {
+                    bool isNewHover = PtInRect(&rcNewBtn, ptCursor);
+                    HBRUSH brNew = CreateSolidBrush(isNewHover ? Themes::g_theme.tab_hover_bg.cr() : Themes::g_theme.tab_bar_bg.cr());
                     HPEN pnNew = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_border.cr());
-                    auto ob = SelectObject(memDC, brNew);
-                    auto op = SelectObject(memDC, pnNew);
+                    auto ob2 = SelectObject(memDC, brNew);
+                    auto op2 = SelectObject(memDC, pnNew);
                     RoundRect(memDC, rcNewBtn.left, rcNewBtn.top, rcNewBtn.right, rcNewBtn.bottom, Themes::g_theme.tab_radius, Themes::g_theme.tab_radius);
+                    SelectObject(memDC, ob2);
+                    SelectObject(memDC, op2);
+                    DeleteObject(brNew);
+                    DeleteObject(pnNew);
+                    SetTextColor(memDC, Themes::g_theme.tab_inactive_text.cr());
+                    DrawTextW(memDC, L"+", 1, &rcNewBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                RestoreDC(memDC, saveDCState);
+                if (needScroll) {
+                    int arrowX = visibleTabBarW + 4;
+                    RECT rcScrollLeft = { arrowX, 4, arrowX + 24, 26 };
+                    bool isLeftHover = PtInRect(&rcScrollLeft, ptCursor);
+                    HBRUSH brLeft = CreateSolidBrush(isLeftHover ? Themes::g_theme.tab_hover_bg.cr() : Themes::g_theme.tab_bar_bg.cr());
+                    HPEN pnLeft = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_border.cr());
+                    auto ob = SelectObject(memDC, brLeft);
+                    auto op = SelectObject(memDC, pnLeft);
+                    RoundRect(memDC, rcScrollLeft.left, rcScrollLeft.top, rcScrollLeft.right, rcScrollLeft.bottom, Themes::g_theme.tab_radius, Themes::g_theme.tab_radius);
                     SelectObject(memDC, ob);
                     SelectObject(memDC, op);
-                    DeleteObject(pnNew);
+                    DeleteObject(brLeft);
+                    DeleteObject(pnLeft);
+                    SetTextColor(memDC, g_tabScrollX > 0 ? Themes::g_theme.tab_active_text.cr() : Themes::g_theme.tab_inactive_text.cr());
+                    DrawTextW(memDC, L"\x25C0", 1, &rcScrollLeft, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    arrowX += 26;
+                    RECT rcScrollRight = { arrowX, 4, arrowX + 24, 26 };
+                    bool isRightHover = PtInRect(&rcScrollRight, ptCursor);
+                    HBRUSH brRight = CreateSolidBrush(isRightHover ? Themes::g_theme.tab_hover_bg.cr() : Themes::g_theme.tab_bar_bg.cr());
+                    HPEN pnRight = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_border.cr());
+                    ob = SelectObject(memDC, brRight);
+                    op = SelectObject(memDC, pnRight);
+                    RoundRect(memDC, rcScrollRight.left, rcScrollRight.top, rcScrollRight.right, rcScrollRight.bottom, Themes::g_theme.tab_radius, Themes::g_theme.tab_radius);
+                    SelectObject(memDC, ob);
+                    SelectObject(memDC, op);
+                    DeleteObject(brRight);
+                    DeleteObject(pnRight);
+                    SetTextColor(memDC, g_tabScrollX < maxScroll ? Themes::g_theme.tab_active_text.cr() : Themes::g_theme.tab_inactive_text.cr());
+                    DrawTextW(memDC, L"\x25B6", 1, &rcScrollRight, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
-                DeleteObject(brNew);
-                SetTextColor(memDC, Themes::g_theme.tab_inactive_text.cr());
-                DrawTextW(memDC, L"+", 1, &rcNewBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(memDC, oldFont);
                 BitBlt(hdc, 0, 0, w, TOOLBAR_H, memDC, 0, 0, SRCCOPY);
                 SelectObject(memDC, oldMemBmp);
                 DeleteObject(memBmp);
                 DeleteDC(memDC);
-            }
-            if (ps.rcPaint.bottom > TOOLBAR_H) {
-                ensureBackbuffer(hdc, w, h);
-                if (g_contentDirty) {
-                    if (g_opt_plugins && Plugins::g_activeCustomEngine && Plugins::g_activeCustomPageContext) {
-                        HBRUSH bg = CreateSolidBrush(RGB(26, 26, 46));
-                        RECT r = { 0, 0, w, h };
-                        FillRect(g_backDC, &r, bg);
-                        DeleteObject(bg);
-                        GLCanvas::beginLayoutPass();
-                        if (Plugins::g_activeCustomEngine->render_page) {
-                            Plugins::g_activeCustomEngine->render_page(Plugins::g_activeCustomPageContext, g_backDC, w, h, g_ren.getScroll());
-                        }
-                        GLCanvas::beginLayoutPass();
-                    }
-                    else if (g_opt_plugins && Plugins::g_activeProtocol && Plugins::g_activeCustomPageContext) {
-                        HBRUSH bg = CreateSolidBrush(RGB(20, 20, 30));
-                        RECT r = { 0, 0, w, h };
-                        FillRect(g_backDC, &r, bg);
-                        DeleteObject(bg);
-                        if (Plugins::g_activeProtocol->render_page) {
-                            Plugins::g_activeProtocol->render_page(Plugins::g_activeCustomPageContext, g_backDC, w, h, g_ren.getScroll());
-                        }
-                    }
-                    else {
-                        if (g_domDirty || g_ren.lastW != w) {
-                            g_ren.updateLayout(g_backDC, w, g_doc);
-                            g_domDirty = false;
-                        }
-                        GLCanvas::beginLayoutPass();
-                        g_ren.drawToScreen(g_backDC, w, h);
-                        GLCanvas::endLayoutPass();
-                    }
-                    g_contentDirty = false;
-                }
-                int srcTop = lume_max(0, (int)ps.rcPaint.top - TOOLBAR_H);
-                int srcBot = lume_min(h, (int)ps.rcPaint.bottom - TOOLBAR_H);
-                int srcLeft = lume_max(0, (int)ps.rcPaint.left);
-                int srcRight = lume_min(w, (int)ps.rcPaint.right);
-                if (srcBot > srcTop && srcRight > srcLeft) {
-                    BitBlt(hdc, srcLeft, TOOLBAR_H + srcTop, srcRight - srcLeft, srcBot - srcTop,
-                        g_backDC, srcLeft, srcTop, SRCCOPY);
-                }
             }
         }
         EndPaint(hw, &ps);
@@ -10070,20 +13366,41 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEMOVE: {
-        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hw, 0};
-        TrackMouseEvent(&tme);
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (pt.y < TOOLBAR_H) {
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hw, 0};
+            TrackMouseEvent(&tme);
+        }
         static int s_lastHoverTab = -1;
         static bool s_lastHoverClose = false;
         static bool s_lastHoverNew = false;
         int curHoverTab = -1;
         bool curHoverClose = false;
         bool curHoverNew = false;
-        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const HTP::Elem* newHoverElem = nullptr;
+        if (pt.y >= TOOLBAR_H) {
+            int docY = pt.y - TOOLBAR_H;
+            int bestArea = 0x7FFFFFFF;
+            for (const auto& h : g_ren.hits) {
+                if (h.targetElem && pt.x >= h.r.left && pt.x <= h.r.right && docY >= h.r.top && docY <= h.r.bottom) {
+                    int area = (h.r.right - h.r.left) * (h.r.bottom - h.r.top);
+                    if (area < bestArea) {
+                        bestArea = area;
+                        newHoverElem = h.targetElem;
+                    }
+                }
+            }
+        }
+        if (newHoverElem != HTP::HTPStyle::g_hoveredElem) {
+            HTP::HTPStyle::g_hoveredElem = newHoverElem;
+            invalidateDOM();
+        }
         if (pt.y >= 0 && pt.y < 28) {
-            const int tabW = 140;
+            int tabCount = (int)g_tabs.size();
+            int tabW = Themes::g_theme.tab_width;
             int curX = 4;
-            for (int i = 0; i < g_tabCount; i++) {
-                RECT rcTab = {curX, 3, curX + tabW, 28};
+            for (int i = 0; i < tabCount; i++) {
+                RECT rcTab = { curX, 3, curX + tabW, 28 };
                 if (pt.x >= rcTab.left && pt.x <= rcTab.right) {
                     curHoverTab = i;
                     RECT rcClose = {rcTab.right - 20, rcTab.top + 4, rcTab.right - 6, rcTab.bottom - 4};
@@ -10092,14 +13409,14 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 curX += tabW + 2;
             }
-            RECT rcNewBtn = {curX + 2, 4, curX + 26, 26};
+            RECT rcNewBtn = { curX + 2, 4, curX + 26, 26 };
             curHoverNew = PtInRect(&rcNewBtn, pt);
         }
         if (curHoverTab != s_lastHoverTab || curHoverClose != s_lastHoverClose || curHoverNew != s_lastHoverNew) {
             s_lastHoverTab = curHoverTab;
             s_lastHoverClose = curHoverClose;
             s_lastHoverNew = curHoverNew;
-            RECT rcTabBar = {0, 0, 4000, 28};
+            RECT rcTabBar = { 0, 0, 4000, 28 };
             InvalidateRect(hw, &rcTabBar, FALSE);
         }
         if (g_mouseCaptured) {
@@ -10170,7 +13487,11 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP: {
+        if (HTP::HTPStyle::g_activeElem) {
+            HTP::HTPStyle::g_activeElem = nullptr;
+            invalidateDOM();
+        }
         if (g_draggingInput) {
             g_draggingInput = false;
             ReleaseCapture();
@@ -10183,16 +13504,24 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    }
     case WM_MBUTTONUP: {
         int rawX = GET_X_LPARAM(lp);
         int rawY = GET_Y_LPARAM(lp);
         if (rawY >= 0 && rawY < 28) {
-            const int tabW = 140;
+            RECT cr;
+            GetClientRect(hw, &cr);
+            int availableWidth = cr.right - 80;
+            int tabCount = (int)g_tabs.size();
+            int tabW = Themes::g_theme.tab_width;
+            if (tabCount > 0 && tabCount * (tabW + 2) > availableWidth) {
+                tabW = (availableWidth / tabCount) - 2;
+                if (tabW < 45) tabW = 45;
+            }
             int curX = 4;
-            for (int i = 0; i < g_tabCount; i++) {
+            for (int i = 0; i < tabCount; i++) {
                 if (rawX >= curX && rawX <= curX + tabW) {
                     closeTab(i);
-                    InvalidateRect(hw, nullptr, FALSE);
                     return 0;
                 }
                 curX += tabW + 2;
@@ -10206,12 +13535,18 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         GetCursorPos(&ptCursor);
         ScreenToClient(hw, &ptCursor);
         if (ptCursor.y >= 0 && ptCursor.y < 28) {
-            if (d > 0 && g_tabIdx > 0) {
-                switchTab(g_tabIdx - 1);
-            }
-            else if (d < 0 && g_tabIdx < g_tabCount - 1) {
-                switchTab(g_tabIdx + 1);
-            }
+            RECT cr;
+            GetClientRect(hw, &cr);
+            int tabCount = (int)g_tabs.size();
+            int fixedTabW = Themes::g_theme.tab_width;
+            if (fixedTabW < MIN_TAB_WIDTH) fixedTabW = MIN_TAB_WIDTH;
+            int totalTabsWidth = tabCount * (fixedTabW + 2);
+            int maxScroll = totalTabsWidth - (cr.right - 100);
+            if (maxScroll < 0) maxScroll = 0;
+            if (d > 0) g_tabScrollX -= 60;
+            else g_tabScrollX += 60;
+            if (g_tabScrollX < 0) g_tabScrollX = 0;
+            if (g_tabScrollX > maxScroll) g_tabScrollX = maxScroll;
             InvalidateRect(hw, nullptr, FALSE);
             return 0;
         }
@@ -10244,42 +13579,76 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        if (g_fullscreenCanvas || g_mouseCaptured) {
+        if (g_fullscreenCanvas) {
+            int mx = GET_X_LPARAM(lp);
+            int my = GET_Y_LPARAM(lp);
+            Script::fireCanvasClick(g_fullscreenCanvasId, mx, my, 1);
+            SetFocus(hw);
+            return 0;
+        }
+        if (g_mouseCaptured) {
             SetFocus(hw);
             return 0;
         }
         int rawX = GET_X_LPARAM(lp);
         int rawY = GET_Y_LPARAM(lp);
         if (rawY >= 0 && rawY < 28) {
-            int tabW = Themes::g_theme.tab_width;
-            if (tabW < 60) tabW = 60;
-            if (tabW > 250) tabW = 250;
-            int curX = 4;
-            for (int i = 0; i < g_tabCount; i++) {
-                RECT rcTab = { curX, 3, curX + tabW, 28 };
-                if (rawX >= rcTab.left && rawX <= rcTab.right) {
-                    RECT rcClose = {rcTab.right - 20, rcTab.top, rcTab.right - 4, rcTab.bottom};
-                    if (rawX >= rcClose.left && rawX <= rcClose.right) {
-                        closeTab(i);
-                    }
-                    else {
-                        switchTab(i);
-                    }
+            RECT cr;
+            GetClientRect(hw, &cr);
+            int tabCount = (int)g_tabs.size();
+            int fixedTabW = Themes::g_theme.tab_width;
+            if (fixedTabW < MIN_TAB_WIDTH) fixedTabW = MIN_TAB_WIDTH;
+            int totalRibbonWidth = tabCount * (fixedTabW + 2) + 32;
+            int navArrowsW = (totalRibbonWidth > (cr.right - 20)) ? 54 : 0;
+            int visibleTabBarW = cr.right - navArrowsW - 8;
+            if (visibleTabBarW < 100) visibleTabBarW = 100;
+            int maxScroll = totalRibbonWidth - visibleTabBarW;
+            if (maxScroll < 0) maxScroll = 0;
+            if (navArrowsW > 0) {
+                int arrowX = visibleTabBarW + 4;
+                RECT rcScrollLeft = {arrowX, 4, arrowX + 24, 26};
+                if (PtInRect(&rcScrollLeft, POINT{rawX, rawY})) {
+                    g_tabScrollX -= (fixedTabW / 2);
+                    if (g_tabScrollX < 0) g_tabScrollX = 0;
                     InvalidateRect(hw, nullptr, FALSE);
                     return 0;
                 }
-                curX += tabW + 2;
+                arrowX += 26;
+                RECT rcScrollRight = {arrowX, 4, arrowX + 24, 26};
+                if (PtInRect(&rcScrollRight, POINT{ rawX, rawY })) {
+                    g_tabScrollX += (fixedTabW / 2);
+                    if (g_tabScrollX > maxScroll) g_tabScrollX = maxScroll;
+                    InvalidateRect(hw, nullptr, FALSE);
+                    return 0;
+                }
             }
-            RECT rcNewBtn = {curX + 2, 4, curX + 26, 26};
-            if (rawX >= rcNewBtn.left && rawX <= rcNewBtn.right) {
-                createNewTab();
-                InvalidateRect(hw, nullptr, FALSE);
-                return 0;
+            if (rawX >= 4 && rawX <= visibleTabBarW) {
+                int curX = 4 - g_tabScrollX;
+                for (int i = 0; i < tabCount; i++) {
+                    RECT rcTab = {curX, 3, curX + fixedTabW, 28};
+                    if (PtInRect(&rcTab, POINT{rawX, rawY})) {
+                        RECT rcClose = {rcTab.right - 20, rcTab.top, rcTab.right - 4, rcTab.bottom};
+                        if (PtInRect(&rcClose, POINT{rawX, rawY})) {
+                            closeTab(i);
+                            return 0;
+                        }
+                        switchTab(i);
+                        return 0;
+                    }
+                    curX += fixedTabW + 2;
+                }
+                RECT rcNewBtn = {curX + 2, 4, curX + 26, 26};
+                if (PtInRect(&rcNewBtn, POINT{ rawX, rawY })) {
+                    createNewTab();
+                    return 0;
+                }
             }
             return 0;
         }
         int mx = rawX;
         int my = rawY - TOOLBAR_H;
+        HTP::HTPStyle::g_activeElem = HTP::HTPStyle::g_hoveredElem;
+        if (HTP::HTPStyle::g_activeElem) invalidateDOM();
         if (g_opt_plugins && Plugins::g_activeCustomEngine && Plugins::g_activeCustomPageContext) {
             if (Plugins::g_activeCustomEngine->on_mouse_down) {
                 Plugins::g_activeCustomEngine->on_mouse_down(Plugins::g_activeCustomPageContext, mx, my, 1);
@@ -10296,13 +13665,19 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         Render::Hit clickedHit;
         bool found = false;
+        int bestArea = 0x7FFFFFFF;
         for (const auto& h : g_ren.hits) {
             if (mx >= h.r.left && mx <= h.r.right && my >= h.r.top && my <= h.r.bottom) {
-                clickedHit = h;
-                found = true;
-                break;
+                int area = (h.r.right - h.r.left) * (h.r.bottom - h.r.top);
+                if (area < bestArea) {
+                    bestArea = area;
+                    clickedHit = h;
+                    found = true;
+                }
             }
         }
+        HTP::HTPStyle::g_activeElem = (found && clickedHit.targetElem) ? clickedHit.targetElem : HTP::HTPStyle::g_hoveredElem;
+        if (HTP::HTPStyle::g_activeElem) invalidateDOM();
         bool ci = false;
         if (found) {
             auto itPlugin = Plugins::g_customTags.find(clickedHit.elemId);
@@ -10335,7 +13710,8 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 sl.dragging = true;
                 SetCapture(hw);
                 float norm = (float)(mx - sl.x) / (float)sl.w;
-                if (norm < 0.0f) norm = 0.0f; if (norm > 1.0f) norm = 1.0f;
+                if (norm < 0.0f) norm = 0.0f;
+                if (norm > 1.0f) norm = 1.0f;
                 sl.val = sl.minVal + norm * (sl.maxVal - sl.minVal);
                 invalidateContent();
                 return 0;
@@ -10364,14 +13740,23 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 invalidateContent();
             }
             else {
-                if (clickedHit.isBtn && !clickedHit.elemId.empty()) {
-                    Bindings::fire_click(clickedHit.elemId.c_str());
+                if (clickedHit.isBtn) {
+                    if (!clickedHit.action.empty() && clickedHit.action != "toggle" && clickedHit.action != "slider") {
+                        DeclarativeActions::execute(clickedHit.action);
+                    }
+                    if (!clickedHit.elemId.empty()) {
+                        Bindings::fire_click(clickedHit.elemId.c_str());
+                    }
                     invalidateContent();
-                    if (!clickedHit.url.empty()) navigateTo(clickedHit.url);
+                    if (!clickedHit.url.empty()) {
+                        if (clickedHit.isExternal) ShellExecuteA(0, "open", clickedHit.url.c_str(), 0, 0, SW_SHOWNORMAL);
+                        else navigateTo(clickedHit.url);
+                    }
                     return 0;
                 }
                 if (!clickedHit.url.empty()) {
-                    navigateTo(clickedHit.url);
+                    if (clickedHit.isExternal) ShellExecuteA(0, "open", clickedHit.url.c_str(), 0, 0, SW_SHOWNORMAL);
+                    else navigateTo(clickedHit.url);
                     return 0;
                 }
             }
@@ -10385,7 +13770,10 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_RBUTTONDOWN: {
-        if (g_fullscreenCanvas || g_mouseCaptured) { SetFocus(hw); return 0; }
+        if (g_fullscreenCanvas || g_mouseCaptured) {
+            SetFocus(hw);
+            return 0;
+        }
         int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp) - TOOLBAR_H;
         Render::Hit clickedHit; bool found = false;
         for (const auto& h : g_ren.hits) {
@@ -10414,10 +13802,18 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         wchar_t wc = (wchar_t)wp;
         if (wc < 32 && wc != L'\b' && wc != L'\r') return 0;
         if (wc == L'\b') {
-            if (inp.selStart != -1 && inp.selStart != inp.cursor) Bindings::deleteSelection(inp);
-            else if (inp.cursor > 0) {
-                inp.cursor--;
-                inp.text.erase(inp.cursor, 1);
+            if (inp.selStart != -1 && inp.selStart != inp.cursor) {
+                Bindings::deleteSelection(inp);
+            }
+            else {
+                while (inp.cursor > 0 && ((uint8_t)inp.text[inp.cursor] & 0xC0) == 0x80) {
+                    inp.cursor--;
+                }
+                if (inp.cursor > 0) {
+                    size_t prev = utf8_prev_pos(inp.text, (size_t)inp.cursor);
+                    inp.text.erase(prev, inp.cursor - prev);
+                    inp.cursor = (int)prev;
+                }
             }
         }
         else if (wc == L'\r' && !inp.multiline) {
@@ -10426,8 +13822,22 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         else {
             Bindings::deleteSelection(inp);
-            if (wc == L'\r') wc = L'\n';
-            LumeWString ws(1, wc);
+            static wchar_t s_highSurrogate = 0;
+            if (IS_HIGH_SURROGATE(wc)) {
+                s_highSurrogate = wc;
+                return 0;
+            }
+            LumeWString ws;
+            if (IS_LOW_SURROGATE(wc) && s_highSurrogate != 0) {
+                wchar_t pair[2] = { s_highSurrogate, wc };
+                ws = LumeWString(pair, 2);
+                s_highSurrogate = 0;
+            }
+            else {
+                s_highSurrogate = 0;
+                if (wc == L'\r') wc = L'\n';
+                ws = LumeWString(1, wc);
+            }
             LumeString utf8_char = wstring_to_utf8(ws);
             inp.text.insert(inp.cursor, utf8_char);
             inp.cursor += (int)utf8_char.length();
@@ -10474,15 +13884,17 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             };
             if (wp == 'C' && ctrl) {
                 if (inp.selStart != -1 && inp.selStart != inp.cursor) {
-                    int s = lume_min(inp.cursor, inp.selStart); int e = lume_max(inp.cursor, inp.selStart);
+                    int s = lume_min(inp.cursor, inp.selStart);
+                    int e = lume_max(inp.cursor, inp.selStart);
                     LumeString sub = inp.text.substr(s, e - s);
+                    LumeWString subW = utf8_to_wstring(sub);
                     if (OpenClipboard(hw)) {
                         EmptyClipboard();
-                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sub.length() + 1);
+                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (subW.length() + 1) * sizeof(wchar_t));
                         if (hg) {
-                            memcpy(GlobalLock(hg), sub.c_str(), sub.length() + 1);
+                            memcpy(GlobalLock(hg), subW.c_str(), (subW.length() + 1) * sizeof(wchar_t));
                             GlobalUnlock(hg);
-                            SetClipboardData(CF_TEXT, hg);
+                            SetClipboardData(CF_UNICODETEXT, hg);
                         }
                         CloseClipboard();
                     }
@@ -10494,12 +13906,14 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                     int s = lume_min(inp.cursor, inp.selStart);
                     int e = lume_max(inp.cursor, inp.selStart);
                     LumeString sub = inp.text.substr(s, e - s);
+                    LumeWString subW = utf8_to_wstring(sub);
                     if (OpenClipboard(hw)) {
-                        EmptyClipboard(); HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sub.length() + 1);
+                        EmptyClipboard();
+                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (subW.length() + 1) * sizeof(wchar_t));
                         if (hg) {
-                            memcpy(GlobalLock(hg), sub.c_str(), sub.length() + 1);
+                            memcpy(GlobalLock(hg), subW.c_str(), (subW.length() + 1) * sizeof(wchar_t));
                             GlobalUnlock(hg);
-                            SetClipboardData(CF_TEXT, hg);
+                            SetClipboardData(CF_UNICODETEXT, hg);
                         }
                         CloseClipboard();
                     }
@@ -10510,14 +13924,16 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == 'V' && ctrl) {
                 if (OpenClipboard(hw)) {
-                    HANDLE h = GetClipboardData(CF_TEXT);
+                    HANDLE h = GetClipboardData(CF_UNICODETEXT);
                     if (h) {
-                        const char* cl = (const char*)GlobalLock(h);
+                        const wchar_t* cl = (const wchar_t*)GlobalLock(h);
                         if (cl) {
                             Bindings::deleteSelection(inp);
-                            LumeString p = cl; p.remove_char('\r');
+                            LumeString p = wstring_to_utf8(LumeWString(cl));
+                            p.remove_char('\r');
                             if (!inp.multiline) p.remove_char('\n');
-                            inp.text.insert(inp.cursor, p); inp.cursor += (int)p.length();
+                            inp.text.insert(inp.cursor, p);
+                            inp.cursor += (int)p.length();
                             GlobalUnlock(h);
                         }
                     }
@@ -10533,18 +13949,24 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == VK_LEFT) {
                 if (ctrl) {
-                    while (inp.cursor > 0 && inp.text[inp.cursor - 1] == ' ') inp.cursor--;
-                    while (inp.cursor > 0 && inp.text[inp.cursor - 1] != ' ' && inp.text[inp.cursor - 1] != '\n') inp.cursor--;
-                } else if (inp.cursor > 0) inp.cursor--;
+                    while (inp.cursor > 0 && inp.text[inp.cursor - 1] == ' ') inp.cursor = (int)utf8_prev_pos(inp.text, inp.cursor);
+                    while (inp.cursor > 0 && inp.text[inp.cursor - 1] != ' ' && inp.text[inp.cursor - 1] != '\n') inp.cursor = (int)utf8_prev_pos(inp.text, inp.cursor);
+                }
+                else if (inp.cursor > 0) {
+                    inp.cursor = (int)utf8_prev_pos(inp.text, inp.cursor);
+                }
                 updateSel(oldC);
                 invalidateDOM();
                 return 0;
             }
             if (wp == VK_RIGHT) {
                 if (ctrl) {
-                    while (inp.cursor < inp.text.length() && inp.text[inp.cursor] != ' ' && inp.text[inp.cursor] != '\n') inp.cursor++;
-                    while (inp.cursor < inp.text.length() && inp.text[inp.cursor] == ' ') inp.cursor++;
-                } else if (inp.cursor < inp.text.length()) inp.cursor++;
+                    while (inp.cursor < (int)inp.text.length() && inp.text[inp.cursor] != ' ' && inp.text[inp.cursor] != '\n') inp.cursor = (int)utf8_next_pos(inp.text, inp.cursor);
+                    while (inp.cursor < (int)inp.text.length() && inp.text[inp.cursor] == ' ') inp.cursor = (int)utf8_next_pos(inp.text, inp.cursor);
+                }
+                else if (inp.cursor < (int)inp.text.length()) {
+                    inp.cursor = (int)utf8_next_pos(inp.text, inp.cursor);
+                }
                 updateSel(oldC);
                 invalidateDOM();
                 return 0;
@@ -10582,8 +14004,13 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (wp == VK_DELETE) {
-                if (inp.selStart != -1 && inp.selStart != inp.cursor) Bindings::deleteSelection(inp);
-                else if (inp.cursor < inp.text.length()) inp.text.erase(inp.cursor, 1);
+                if (inp.selStart != -1 && inp.selStart != inp.cursor) {
+                    Bindings::deleteSelection(inp);
+                }
+                else if (inp.cursor < (int)inp.text.length()) {
+                    size_t next = utf8_next_pos(inp.text, (size_t)inp.cursor);
+                    inp.text.erase(inp.cursor, next - inp.cursor);
+                }
                 invalidateDOM();
                 return 0;
             }
@@ -10629,7 +14056,10 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             bool ov = false;
             for (auto& h : g_ren.hits) {
                 if (pt.x >= h.r.left && pt.x <= h.r.right && pt.y >= h.r.top && pt.y <= h.r.bottom) {
-                    if (!h.url.empty() || h.isBtn || h.isGLCanvas) { ov = true; break; }
+                    if (!h.url.empty() || h.isBtn || h.isGLCanvas) {
+                        ov = true;
+                        break;
+                    }
                     if (h.isInput) {
                         SetCursor(LoadCursor(0, IDC_IBEAM));
                         return TRUE;
@@ -10647,46 +14077,106 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             createNewTab();
             return 0;
         }
+        if (id == ID_GO) {
+            wchar_t b[2048] = {};
+            GetWindowTextW(g_addressBar, b, 2048);
+            navigateTo(wstring_to_utf8(b));
+            return 0;
+        }
+        if (id == ID_BACK) {
+            goBack();
+            return 0;
+        }
+        if (id == ID_FWD) {
+            goFwd();
+            return 0;
+        }
+        if (id == ID_REF) {
+            navigateTo(g_curUrl);
+            return 0;
+        }
         if (id == ID_MENU_BTN) {
+            LumeVector<ThemedMenuItem*> pool;
+            auto addItem = [&](HMENU m, UINT uId, const wchar_t* title, bool chk = false, bool dis = false) {
+                auto* it = new ThemedMenuItem();
+                it->text = title;
+                pool.push_back(it);
+                UINT f = MF_OWNERDRAW | (chk ? MF_CHECKED : 0) | (dis ? MF_GRAYED : 0);
+                AppendMenuW(m, f, uId, (LPCWSTR)it);
+            };
+            auto addSub = [&](HMENU parent, HMENU child, const wchar_t* title) {
+                auto* it = new ThemedMenuItem();
+                it->text = title;
+                it->isSubmenu = true;
+                pool.push_back(it);
+                AppendMenuW(parent, MF_POPUP | MF_OWNERDRAW, (UINT_PTR)child, (LPCWSTR)it);
+            };
+            auto addSep = [&](HMENU m) {
+                auto* it = new ThemedMenuItem();
+                it->isSeparator = true;
+                pool.push_back(it);
+                AppendMenuW(m, MF_OWNERDRAW | MF_SEPARATOR, 0, (LPCWSTR)it);
+            };
+            auto setMenuTheme = [](HMENU m) {
+                MENUINFO mi = { sizeof(mi) };
+                mi.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
+                mi.hbrBack = Themes::g_theme.hBrToolbar;
+                SetMenuInfo(m, &mi);
+            };
             HMENU hMenu = CreatePopupMenu();
+            setMenuTheme(hMenu);
             HMENU hHistMenu = CreatePopupMenu();
+            setMenuTheme(hHistMenu);
             int histCount = 0;
             for (int i = (int)g_hist.size() - 1; i >= 0 && histCount < 15; --i) {
-                LumeWString wurl = utf8_to_wstring(g_hist[i]);
-                AppendMenuW(hHistMenu, MF_STRING, IDM_HIST_START + i, wurl.c_str());
+                addItem(hHistMenu, IDM_HIST_START + i, utf8_to_wstring(g_hist[i]).c_str());
                 histCount++;
             }
-            if (histCount == 0) AppendMenuW(hHistMenu, MF_STRING | MF_DISABLED, 0, L"No History");
-            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hHistMenu, L"History");
+            if (histCount == 0) addItem(hHistMenu, 0, L"No History", false, true);
+            addSub(hMenu, hHistMenu, L"History");
             HMENU hLuaMenu = CreatePopupMenu();
-            AppendMenuW(hLuaMenu, MF_STRING | (g_opt_lua_http ? MF_CHECKED : MF_UNCHECKED), IDM_LUA_HTTP, L"Allow HTTP Requests (Lua)");
-            AppendMenuW(hLuaMenu, MF_STRING | (g_opt_lua_mouse ? MF_CHECKED : MF_UNCHECKED), IDM_LUA_MOUSE, L"Allow Mouse Tracking (Lua)");
-            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hLuaMenu, L"Lua Bindings");
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+            setMenuTheme(hLuaMenu);
+            addItem(hLuaMenu, IDM_LUA_HTTP, L"Allow HTTP Requests (Lua)", g_opt_lua_http);
+            addItem(hLuaMenu, IDM_LUA_MOUSE, L"Allow Mouse Tracking (Lua)", g_opt_lua_mouse);
+            addSub(hMenu, hLuaMenu, L"Lua Bindings");
+            addSep(hMenu);
+            Plugins::rescanPlugins();
             HMENU hPlugMenu = CreatePopupMenu();
+            setMenuTheme(hPlugMenu);
             int pIdx = 0;
             for (auto& p : Plugins::g_plugins) {
-                UINT flags = MF_STRING | (p.enabled ? MF_CHECKED : MF_UNCHECKED);
-                AppendMenuW(hPlugMenu, flags, IDM_PLUGIN_START + pIdx, utf8_to_wstring(p.name).c_str());
+                addItem(hPlugMenu, IDM_PLUGIN_START + pIdx, utf8_to_wstring(p.name).c_str(), p.enabled);
                 pIdx++;
             }
-            if (pIdx == 0) AppendMenuW(hPlugMenu, MF_STRING | MF_DISABLED, 0, L"No plugins loaded");
-            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hPlugMenu, L"Plugins");
-            HMENU hThemeMenu = CreatePopupMenu();
-            Themes::scanThemes();
-            for (int i = 0; i < (int)Themes::g_themeFiles.size(); ++i) {
-                LumeWString wname = utf8_to_wstring(Themes::g_themeNames[i]);
-                UINT flags = MF_STRING | (i == Themes::g_curThemeIdx ? MF_CHECKED : MF_UNCHECKED);
-                AppendMenuW(hThemeMenu, flags, IDM_THEME_START + i, wname.c_str());
+            if (pIdx == 0) addItem(hPlugMenu, 0, L"No plugins loaded", false, true);
+            addSub(hMenu, hPlugMenu, L"Plugins");
+            Extensions::scan();
+            HMENU hExtMenu = CreatePopupMenu();
+            setMenuTheme(hExtMenu);
+            addItem(hExtMenu, IDM_EXT_HTTP, L"Allow Extensions HTTP", g_opt_ext_http);
+            addSep(hExtMenu);
+            int eIdx = 0;
+            for (auto& ext : Extensions::g_extensions) {
+                addItem(hExtMenu, IDM_EXT_START + eIdx, utf8_to_wstring(ext.name).c_str(), ext.enabled);
+                eIdx++;
             }
-            if (Themes::g_themeFiles.empty()) AppendMenuW(hThemeMenu, MF_STRING | MF_DISABLED, 0, L"No .xtheme found");
-            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hThemeMenu, L"Themes");
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(hMenu, MF_STRING, IDM_CONSOLE, L"Console");
-            AppendMenuW(hMenu, MF_STRING | (g_opt_gpu ? MF_CHECKED : MF_UNCHECKED), IDM_GPU_TOGGLE, L"Enable GPU (OpenGL)");
+            if (eIdx == 0) addItem(hExtMenu, 0, L"No extensions installed", false, true);
+            addSub(hMenu, hExtMenu, L"Extensions");
+            Themes::scanThemes();
+            HMENU hThemeMenu = CreatePopupMenu();
+            setMenuTheme(hThemeMenu);
+            for (int i = 0; i < (int)Themes::g_themeFiles.size(); ++i) {
+                addItem(hThemeMenu, IDM_THEME_START + i, utf8_to_wstring(Themes::g_themeNames[i]).c_str(), (i == Themes::g_curThemeIdx));
+            }
+            if (Themes::g_themeFiles.empty()) addItem(hThemeMenu, 0, L"No .xtheme found", false, true);
+            addSub(hMenu, hThemeMenu, L"Themes");
+            addSep(hMenu);
+            addItem(hMenu, IDM_CONSOLE, L"Console");
+            addItem(hMenu, IDM_NOSCRIPT, L"NoScript (Block Scripts)", g_opt_noscript);
             RECT r; GetWindowRect(g_menuBtn, &r);
             int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN, r.right, r.bottom, 0, hw, NULL);
             DestroyMenu(hMenu);
+            for (auto* it : pool) delete it;
             if (cmd >= IDM_HIST_START && cmd < IDM_HIST_START + 1000) {
                 int idx = cmd - IDM_HIST_START;
                 if (idx >= 0 && idx < (int)g_hist.size()) {
@@ -10697,61 +14187,48 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             else if (cmd >= IDM_THEME_START && cmd < IDM_THEME_START + 100) {
                 Themes::applyTheme(cmd - IDM_THEME_START);
             }
-            else if (cmd >= IDM_PLUGIN_START && cmd < IDM_PLUGIN_START + 1000) {
+            else if (cmd >= IDM_PLUGIN_START && cmd < IDM_PLUGIN_START + 500) {
                 int pId = cmd - IDM_PLUGIN_START;
                 if (pId >= 0 && pId < (int)Plugins::g_plugins.size()) {
                     auto& p = Plugins::g_plugins[pId];
                     p.enabled = !p.enabled;
                     if (!p.enabled && p.hModule) {
                         auto sf = (void(*)())GetProcAddress(p.hModule, "lume_plugin_shutdown");
-                        if (sf) {
-                            SAFE_PLUGIN_CALL(
-                                sf(),
-                                LumeString("Crash intercepted in plugin shutdown: ") + p.name
-                            );
-                        }
+                        if (sf) sf();
+                        FreeLibrary(p.hModule);
+                        p.hModule = nullptr;
                     }
-                    for (int i = 0; i < MAX_LUME_TABS; i++) {
-                        g_rens[i].reset();
+                    else if (p.enabled && !p.hModule) {
+                        p.hModule = LoadLibraryW(utf8_to_wstring(p.path).c_str());
                     }
+                    g_ren.reset();
                     Plugins::reboot();
                     navigateTo(g_curUrl.empty() ? "about:home" : g_curUrl);
                 }
-                return 0;
+            }
+            else if (cmd >= IDM_EXT_START && cmd < IDM_EXT_START + 500) {
+                int extId = cmd - IDM_EXT_START;
+                if (extId >= 0 && extId < (int)Extensions::g_extensions.size()) {
+                    Extensions::g_extensions[extId].enabled = !Extensions::g_extensions[extId].enabled;
+                    navigateTo(g_curUrl.empty() ? "about:home" : g_curUrl);
+                }
+            }
+            else if (cmd == IDM_EXT_HTTP) {
+                g_opt_ext_http = !g_opt_ext_http;
             }
             else if (cmd == IDM_LUA_HTTP) g_opt_lua_http = !g_opt_lua_http;
             else if (cmd == IDM_LUA_MOUSE) g_opt_lua_mouse = !g_opt_lua_mouse;
-            else if (cmd == IDM_CONSOLE) {
-                openConsoleWindow();
-            }
-            else if (cmd == IDM_GPU_TOGGLE) {
-                g_opt_gpu = !g_opt_gpu;
-                if (g_opt_gpu) GLLoader::load();
-                else {
-                    GLCanvas::destroyAll();
-                    GLLoader::unload();
-                }
-                invalidateContent();
+            else if (cmd == IDM_CONSOLE) openConsoleWindow();
+            else if (cmd == IDM_NOSCRIPT) {
+                g_opt_noscript = !g_opt_noscript;
+                navigateTo(g_curUrl.empty() ? "about:home" : g_curUrl);
             }
             return 0;
         }
-        if (id == ID_GO) {
-            wchar_t b[2048] = {};
-            GetWindowTextW(g_addressBar, b, 2048);
-            navigateTo(wstring_to_utf8(b));
-        }
-        else if (id == ID_BACK) goBack();
-        else if (id == ID_FWD) goFwd();
-        else if (id == ID_REF) navigateTo(g_curUrl);
         return 0;
     }
-    case WM_NOTIFY: {
-        LPNMHDR nm = (LPNMHDR)lp;
-        if (nm->hwndFrom == g_tabControl && nm->code == TCN_SELCHANGE) {
-            switchTab(TabCtrl_GetCurSel(g_tabControl));
-        }
+    case WM_NOTIFY:
         return 0;
-    }
     case WM_APP + 100: {
         closeTab((int)wp);
         return 0;
@@ -10782,32 +14259,32 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_renderPending && g_mainWnd) {
                 g_renderPending = false;
-                if (!g_tabControl || g_tabIdx == TabCtrl_GetCurSel(g_tabControl)) {
-                    RECT cr;
-                    GetClientRect(g_mainWnd, &cr);
-                    RECT contentRect = { 0, TOOLBAR_H, cr.right, cr.bottom - STATUS_H };
-                    InvalidateRect(g_mainWnd, &contentRect, FALSE);
+                HWND hVp = PageViewportGL::getHwnd();
+                if (hVp) {
+                    InvalidateRect(hVp, nullptr, FALSE);
                 }
+                RECT cr;
+                GetClientRect(g_mainWnd, &cr);
+                RECT contentRect = { 0, TOOLBAR_H, cr.right, cr.bottom - STATUS_H };
+                InvalidateRect(g_mainWnd, &contentRect, FALSE);
             }
             return 0;
         }
-        for (int t = 0; t < g_tabCount; t++) {
-            auto it = Script::g_timerRefs_arr[t].find(id);
-            if (it != Script::g_timerRefs_arr[t].end() && Script::g_L_arr[t]) {
-                TabScope scope(t);
-                lua_rawgeti(Script::g_L, LUA_REGISTRYINDEX, it->second);
-                if (!lua_isfunction(Script::g_L, -1)) {
-                    lua_pop(Script::g_L, 1);
+        if (g_tabIdx >= 0 && g_tabIdx < (int)g_tabs.size()) {
+            TabContext* tab = g_tabs[g_tabIdx];
+            auto it = tab->timerRefs.find(id);
+            if (it != tab->timerRefs.end() && tab->L) {
+                lua_rawgeti(tab->L, LUA_REGISTRYINDEX, it->second);
+                if (!lua_isfunction(tab->L, -1)) {
+                    lua_pop(tab->L, 1);
                     KillTimer(hw, id);
-                    Script::g_timerRefs.erase(it);
-                    break;
+                    tab->timerRefs.erase(it);
                 }
-                if (!Script::safeCall(Script::g_L, 0, 0, "Lua Timer")) {
+                else if (!Script::safeCall(tab->L, 0, 0, "Lua Timer")) {
                     KillTimer(hw, id);
-                    luaL_unref(Script::g_L, LUA_REGISTRYINDEX, it->second);
-                    Script::g_timerRefs.erase(it);
+                    luaL_unref(tab->L, LUA_REGISTRYINDEX, it->second);
+                    tab->timerRefs.erase(it);
                 }
-                break;
             }
         }
         return 0;
@@ -10815,10 +14292,12 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
     case WM_KILLFOCUS: {
         if (msg == WM_KILLFOCUS || LOWORD(wp) == WA_INACTIVE) {
-            for (int t = 0; t < MAX_LUME_TABS; t++) {
-                memset(Bindings::g_keyPressed_arr[t], 0, sizeof(Bindings::g_keyPressed_arr[t]));
-                memset(Bindings::g_keyReleased_arr[t], 0, sizeof(Bindings::g_keyReleased_arr[t]));
+            for (size_t t = 0; t < g_tabs.size(); t++) {
+                memset(g_tabs[t]->keyPressed, 0, sizeof(g_tabs[t]->keyPressed));
+                memset(g_tabs[t]->keyReleased, 0, sizeof(g_tabs[t]->keyReleased));
             }
+            memset(Bindings::g_keyPressed, 0, sizeof(Bindings::g_keyPressed));
+            memset(Bindings::g_keyReleased, 0, sizeof(Bindings::g_keyReleased));
         }
         return 0;
     }
@@ -10840,6 +14319,15 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         Plugins::unloadAll();
         cleanupBackbuffer();
         FontCache::clear();
+        AARenderer::cleanup();
+        if (g_uiFont) {
+            DeleteObject(g_uiFont);
+            g_uiFont = nullptr;
+        }
+        if (g_consoleFont) {
+            DeleteObject(g_consoleFont);
+            g_consoleFont = nullptr;
+        }
         Gdiplus::GdiplusShutdown(g_gdiplusToken);
         PostQuitMessage(0);
         return 0;
@@ -10849,50 +14337,117 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hw, nullptr, FALSE);
         return 0;
     case WM_PAGE_LOADED: {
-        LumeVector<LumePair<int, PendingPage>> toProcess;
-        {
+        LumeVector<PendingPage> toProcess; {
             LumeLockGuard<LumeMutex> lock(g_pageMutex);
-            for (int t = 0; t < g_tabCount; t++) {
-                for (const auto& pp : g_pendingPages_arr[t]) {
-                    if (pp.navId == g_currentNavId_arr[t]) {
-                        toProcess.push_back({ t, pp });
-                    }
-                }
-                g_pendingPages_arr[t].clear();
-            }
+            toProcess = g_pendingPages;
+            g_pendingPages.clear();
         }
-        for (auto& item : toProcess) {
-            int t = item.first;
-            if (t >= g_tabCount) continue;
-            TabScope scope(t);
-            auto& pp = item.second;
-            if (!pp.isHistoryNav) {
-                g_hist.push_back(pp.url);
-                if (g_hist.size() > 50) { g_hist.erase(g_hist.begin()); if (g_histPos > 0) g_histPos--; }
-                g_histPos = (int)g_hist.size() - 1;
+        for (auto& pp : toProcess) {
+            if (pp.navId == g_currentNavId) {
+                if (!pp.isHistoryNav) {
+                    g_hist.push_back(pp.url);
+                    if (g_hist.size() > 50) {
+                        g_hist.erase(g_hist.begin());
+                        if (g_histPos > 0) g_histPos--;
+                    }
+                    g_histPos = (int)g_hist.size() - 1;
+                }
+                if (pp.error) {
+                    loadContent(pp.body, pp.url, true);
+                    setStatus("Err");
+                }
+                else {
+                    loadContent(pp.body, pp.url);
+                    setStatus("OK");
+                }
+                updateTabTitle(g_tabIdx);
             }
-            if (pp.error) {
-                loadContent(pp.body, pp.url, true);
-                setStatus("Err");
-            }
-            else {
-                loadContent(pp.body, pp.url);
-                setStatus("OK");
-            }
-            updateTabTitle(t);
         }
         return 0;
     }
     case WM_NAVIGATE_DEFERRED: {
         LumeString* url = (LumeString*)wp;
         if (url) {
-            navigateTo(*url);
+            if (!g_tabs.empty() && g_tabIdx >= 0 && g_tabIdx < (int)g_tabs.size()) {
+                navigateTo(*url);
+            }
             delete url;
         }
         return 0;
     }
+    case WM_MEASUREITEM: {
+        LPMEASUREITEMSTRUCT mis = (LPMEASUREITEMSTRUCT)lp;
+        if (mis->CtlType == ODT_MENU) {
+            ThemedMenuItem* item = (ThemedMenuItem*)mis->itemData;
+            if (item && item->isSeparator) {
+                mis->itemHeight = 8;
+                mis->itemWidth = 100;
+            }
+            else {
+                mis->itemHeight = 28;
+                int len = item ? (int)item->text.length() : 10;
+                mis->itemWidth = len * 8 + 60;
+                if (mis->itemWidth < 190) mis->itemWidth = 190;
+            }
+            return TRUE;
+        }
+        break;
+    }
     case WM_DRAWITEM: {
         LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlType == ODT_MENU) {
+            ThemedMenuItem* item = (ThemedMenuItem*)dis->itemData;
+            HDC dc = dis->hDC;
+            RECT r = dis->rcItem;
+            bool selected = (dis->itemState & ODS_SELECTED);
+            bool checked = (dis->itemState & ODS_CHECKED);
+            bool disabled = (dis->itemState & ODS_GRAYED);
+            FillRect(dc, &r, Themes::g_theme.hBrToolbar);
+            if (item && item->isSeparator) {
+                HPEN pSep = CreatePen(PS_SOLID, 1, Themes::g_theme.tab_border.cr());
+                auto op = SelectObject(dc, pSep);
+                int midY = (r.top + r.bottom) / 2;
+                MoveToEx(dc, r.left + 8, midY, NULL);
+                LineTo(dc, r.right - 8, midY);
+                SelectObject(dc, op);
+                DeleteObject(pSep);
+                return TRUE;
+            }
+            if (selected && !disabled) {
+                HBRUSH brHover = CreateSolidBrush(Themes::g_theme.btn_hover.cr());
+                HPEN pnHover = CreatePen(PS_SOLID, 1, Themes::g_theme.btn_border.cr());
+                auto ob = SelectObject(dc, brHover);
+                auto op = SelectObject(dc, pnHover);
+                RECT rH = r;
+                InflateRect(&rH, -2, -1);
+                RoundRect(dc, rH.left, rH.top, rH.right, rH.bottom, Themes::g_theme.btn_radius, Themes::g_theme.btn_radius);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                DeleteObject(brHover);
+                DeleteObject(pnHover);
+            }
+            if (checked) {
+                SetTextColor(dc, Themes::g_theme.tab_active_border.cr());
+                SetBkMode(dc, TRANSPARENT);
+                RECT rCheck = { r.left + 6, r.top, r.left + 22, r.bottom };
+                DrawTextW(dc, L"\x2713", 1, &rCheck, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            if (item) {
+                SetBkMode(dc, TRANSPARENT);
+                COLORREF txtCol = disabled ? Themes::g_theme.tab_inactive_text.cr() : Themes::g_theme.btn_text.cr();
+                SetTextColor(dc, txtCol);
+                HFONT oldFont = (HFONT)SelectObject(dc, FontCache::get(Themes::g_theme.font_size, false, false, Themes::g_theme.font_name.c_str()));
+                RECT rText = { r.left + 26, r.top, r.right - 24, r.bottom };
+                DrawTextW(dc, item->text.c_str(), (int)item->text.length(), &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                if (item->isSubmenu) {
+                    RECT rArrow = { r.right - 20, r.top, r.right - 6, r.bottom };
+                    DrawTextW(dc, L"\x25B8", 1, &rArrow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                SelectObject(dc, oldFont);
+            }
+            return TRUE;
+        }
         if (dis->CtlType == ODT_BUTTON) {
             HDC dc = dis->hDC;
             RECT r = dis->rcItem;
@@ -10914,15 +14469,18 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                 auto ob = SelectObject(dc, br);
                 auto op = SelectObject(dc, pn);
                 RoundRect(dc, r.left, r.top, r.right, r.bottom, Themes::g_theme.btn_radius, Themes::g_theme.btn_radius);
-                SelectObject(dc, ob); SelectObject(dc, op);
-                DeleteObject(br); DeleteObject(pn);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                DeleteObject(br);
+                DeleteObject(pn);
             }
             wchar_t text[16] = {};
             GetWindowTextW(dis->hwndItem, text, 16);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, Themes::g_theme.btn_text.cr());
-            SelectObject(dc, FontCache::get(isWin95 ? 12 : 14, isWin95));
+            HFONT oldFont = (HFONT)SelectObject(dc, FontCache::get(isWin95 ? 12 : 14, isWin95));
             DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, oldFont);
             return TRUE;
         }
         break;
@@ -10945,11 +14503,16 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)Themes::g_theme.hBrStatus;
     }
     case WM_MOUSELEAVE: {
+        if (HTP::HTPStyle::g_hoveredElem || HTP::HTPStyle::g_activeElem) {
+            HTP::HTPStyle::g_hoveredElem = nullptr;
+            HTP::HTPStyle::g_activeElem = nullptr;
+            invalidateDOM();
+        }
         if (s_lastHoveredBtn) {
             InvalidateRect(s_lastHoveredBtn, nullptr, FALSE);
             s_lastHoveredBtn = nullptr;
         }
-        RECT rcTabBar = { 0, 0, 4000, 28 };
+        RECT rcTabBar = {0, 0, 4000, 28};
         InvalidateRect(hw, &rcTabBar, FALSE);
         return 0;
     }
@@ -10957,13 +14520,10 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hw, msg, wp, lp);
 }
 int WINAPI WinMain(HINSTANCE hI, HINSTANCE, LPSTR cmd, int show) {
-    for (int i = 0; i < MAX_LUME_TABS; i++) {
-        g_histPoss[i] = -1;
-        Script::g_keyDownRef_arr[i] = -2;
-    }
+    __security_init_cookie();
     Themes::g_theme = LumeTheme();
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-    INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX ic = { sizeof(ic), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&ic);
     initHighResTimer();
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -10971,6 +14531,7 @@ int WINAPI WinMain(HINSTANCE hI, HINSTANCE, LPSTR cmd, int show) {
     GLLoader::load();
     Plugins::initHostAPI();
     Plugins::discoverPlugins();
+    Extensions::scan();
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -10981,29 +14542,40 @@ int WINAPI WinMain(HINSTANCE hI, HINSTANCE, LPSTR cmd, int show) {
     wc.lpszClassName = L"LumeClass";
     wc.hIcon = LoadIcon(0, IDI_APPLICATION);
     RegisterClassExW(&wc);
-    GLCanvas::registerClass(hI);
     Themes::init();
-    g_mainWnd = CreateWindowExW(
-        WS_EX_ACCEPTFILES,
-        L"LumeClass",
-        L"Lume",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1024, 768,
-        0, 0, hI, 0);
+    g_mainWnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"LumeClass", L"Lume", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1024, 768, 0, 0, hI, 0);
     if (!g_mainWnd) return 1;
+    TabContext* firstTab = new TabContext(g_nextTabId++);
+    g_tabs.push_back(firstTab);
+    g_selectedTabIdx = 0;
+    g_tabIdx = 0;
+    g_selectedTab = 0;
+    g_activeTab = firstTab;
+    firstTab->restoreState();
     ShowWindow(g_mainWnd, show);
     UpdateWindow(g_mainWnd);
+    LumeString startUrl = "about:home";
     if (cmd && lstrlenA(cmd) > 0) {
         LumeString a = cmd;
         if (!a.empty() && a.front() == '"') a.erase(a.begin());
         if (!a.empty() && a.back() == '"') a.pop_back();
-        if (!a.empty()) navigateTo(a);
+        if (!a.empty()) startUrl = a;
     }
+    navigateTo(startUrl);
     MSG msg;
     while (GetMessage(&msg, 0, 0, 0)) {
         TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        __try {
+            DispatchMessage(&msg);
+        }
+        __except (GetExceptionCode() == LUA_PANIC_CODE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        }
     }
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        delete g_tabs[i];
+    }
+    g_tabs.clear();
+    g_activeTab = nullptr;
     Plugins::unloadAll();
     cleanupBackbuffer();
     FontCache::clear();
